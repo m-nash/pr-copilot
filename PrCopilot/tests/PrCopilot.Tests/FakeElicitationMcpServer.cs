@@ -6,9 +6,23 @@ using ModelContextProtocol.Protocol;
 
 namespace PrCopilot.Tests;
 
-internal class FakeElicitationMcpServer(params string[] choices) : FakeSamplingMcpServer("{\"mapsToChoice\":null}")
+internal class FakeElicitationMcpServer : FakeSamplingMcpServer
 {
-    private readonly Queue<string> _choices = new(choices);
+    private readonly Queue<string> _choices;
+
+    public FakeElicitationMcpServer(params string[] choices)
+        : this("{\"mapsToChoice\":null}", choices)
+    {
+    }
+
+    private FakeElicitationMcpServer(string samplingResponse, string[] choices)
+        : base(samplingResponse)
+    {
+        _choices = new(choices);
+    }
+
+    public static FakeElicitationMcpServer WithSamplingResponse(string samplingResponse, params string[] choices) =>
+        new(samplingResponse, choices);
 
     public List<ElicitRequestParams> Elicitations { get; } = [];
     public Func<ElicitRequestParams, CancellationToken, Task>? BeforeResponse { get; set; }

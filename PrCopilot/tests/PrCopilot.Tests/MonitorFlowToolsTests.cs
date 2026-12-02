@@ -12,6 +12,9 @@ namespace PrCopilot.Tests;
 public class MonitorFlowToolsTests : IDisposable
 {
     private const string Explanation = "{\"explanation\":\"Review the change\",\"recommendation\":\"Add a test\",\"recommendationType\":\"implement\"}";
+
+    // What Copilot CLI returns when adaptive thinking spends the whole sampling budget before any JSON.
+    private const string ContentFilterResponse = "The model returned no content because the response was blocked by content filtering.";
     private readonly FakeGitHubCliFixture _gh = new();
 
     [Fact]
@@ -30,15 +33,24 @@ public class MonitorFlowToolsTests : IDisposable
     }
 
     [Fact]
-    public async Task ExplainComment_StopsAfterTwoInvalidResponses()
+    public async Task ExplainComment_ReturnsTaskToAgentAfterTwoUnusableResponses()
     {
-        var server = new FakeSamplingMcpServer("{\"explanation\":\"Review the");
+        var server = new FakeSamplingMcpServer(ContentFilterResponse);
         var state = new MonitorState();
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => HandleViaSamplingAsync(server, state, "explain_comment"));
-
-        Assert.Contains("after 2 attempts", error.Message);
+        Assert.False(await HandleViaSamplingAsync(server, state, "explain_comment"));
         Assert.Equal([4096, 8192], server.Requests.Select(request => request.MaxTokens));
+        Assert.Null(state.LastRecommendation);
+        Assert.Null(state.SamplingCompletionEvent);
+    }
+
+    [Fact]
+    public async Task ExplainComment_EmptyExplanation_ReturnsTaskToAgent()
+    {
+        var server = new FakeSamplingMcpServer("{\"explanation\":\"\",\"recommendation\":\"\"}");
+        var state = new MonitorState();
+
+        Assert.False(await HandleViaSamplingAsync(server, state, "explain_comment"));
         Assert.Null(state.LastRecommendation);
         Assert.Null(state.SamplingCompletionEvent);
     }
@@ -89,6 +101,46 @@ public class MonitorFlowToolsTests : IDisposable
             Assert.Empty(server.Elicitations);
             Assert.Equal(2, server.Requests.Count);
             Assert.Empty(_gh.ReadRequests());
+        }
+        finally
+        {
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Fact]
+    public async Task PrMonitorNextStep_ExplainCommentFailure_DelegatesExplanationToAgent()
+    {
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        using var session = new MonitorSession
+        {
+            State = new MonitorState
+            {
+                Owner = owner,
+                Repo = "repo",
+                PrNumber = 42,
+                SessionFolder = _gh.DirectoryPath,
+                CurrentState = MonitorStateId.AwaitingUser,
+                CommentFlow = CommentFlowState.SingleCommentPrompt,
+                UnresolvedComments = [new CommentInfo { Id = "first", Author = "reviewer", Body = "First comment", RestCommentId = 1 }]
+            }
+        };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        var server = FakeElicitationMcpServer.WithSamplingResponse(ContentFilterResponse, "resume");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            using var response = JsonDocument.Parse(await new MonitorFlowTools().PrMonitorNextStep(
+                monitorId, "user_chose", "explain", server: server, cancellationToken: cancellation.Token));
+
+            Assert.Equal("explain_comment", response.RootElement.GetProperty("task").GetString());
+            Assert.Contains("\"recommendation\"", response.RootElement.GetProperty("instructions").GetString()!);
+            Assert.Equal("explain_comment", session.State.PendingAction?.Task);
+            Assert.Empty(server.Elicitations);
+            Assert.Equal(2, server.Requests.Count);
         }
         finally
         {
