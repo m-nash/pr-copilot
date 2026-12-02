@@ -77,8 +77,8 @@ public class MonitorFlowTools
     /// Attempt to handle an execute action server-side via sampling.
     /// If successful, sets state.SamplingCompletionEvent so the caller can feed
     /// the result back to the state machine. Returns false if the task is not
-    /// sampling-eligible, or if compose_reply gets no usable reply so the agent
-    /// composes it instead. Otherwise throws if sampling fails for an eligible task.
+    /// sampling-eligible, or if sampling yields no usable explanation or reply,
+    /// so the agent performs the task instead.
     /// </summary>
     private static async Task<bool> TryHandleViaSamplingAsync(
         McpServer server,
@@ -102,7 +102,10 @@ public class MonitorFlowTools
                         explanation = await SamplingHelper.ExplainCommentAsync(server, comment, state, retryMaxTokens, cancellationToken);
                     }
                     if (explanation == null)
-                        throw new InvalidOperationException("Sampling failed to explain comment after 2 attempts — LLM returned response that could not be parsed");
+                    {
+                        DebugLogger.Log("Sampling", "Explain failed after 2 attempts — returning explain_comment to the agent");
+                        return false;
+                    }
 
                     // Prefer the structured recommendation; fall back to the full explanation text if needed
                     if (!string.IsNullOrWhiteSpace(explanation.Recommendation))
@@ -116,7 +119,8 @@ public class MonitorFlowTools
                     }
                     else
                     {
-                        throw new InvalidOperationException("Sampling failed to provide a usable explanation — both Recommendation and Explanation are empty");
+                        DebugLogger.Log("Sampling", "Explanation and Recommendation are both empty — returning explain_comment to the agent");
+                        return false;
                     }
 
                     state.SamplingCompletionEvent = "task_complete";

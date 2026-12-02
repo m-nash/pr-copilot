@@ -136,7 +136,7 @@ Each CI or conflict action runs at most once per commit, and after two automatic
 
 Starting monitoring again reconnects to an active session but initializes a fresh session after a monitor has stopped. `ready` re-presents a pending prompt or returns `resume_pending_task` with the original action and reconciliation instructions; it never marks work complete or automatically repeats a GitHub write. This also applies to multi-PR monitoring. After pushing a fix, reconnect and report the original task's completion event rather than resetting the monitor or reapplying completed work. Pending actions are retained for the lifetime of the MCP server, not across server restarts.
 
-Concurrent starts for the same PR share one initialization with independently cancelable waits. Canceling a wait does not abort the shared startup, while an already-canceled request creates no work. Reviewer-comment explanations fetch the matching file patch across all PR file pages and use a 4,096-token sampling budget, with one 8,192-token retry if the response JSON is incomplete or invalid.
+Concurrent starts for the same PR share one initialization with independently cancelable waits. Canceling a wait does not abort the shared startup, while an already-canceled request creates no work. Reviewer-comment explanations fetch the matching file patch across all PR file pages and use a 4,096-token sampling budget, with one 8,192-token retry if the response JSON is incomplete or invalid. If neither attempt yields a usable explanation, the agent receives the `explain_comment` task instead of an error prompt.
 
 ### CLI flags
 
