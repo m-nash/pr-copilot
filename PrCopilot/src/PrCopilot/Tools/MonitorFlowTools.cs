@@ -1552,6 +1552,7 @@ public class MonitorFlowTools
             return null;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (MonitorTransitions.IsPendingPromptCurrent(state, status))
         {
             DebugLogger.Log("NextStep", "The waiting prompt still describes the PR");
@@ -1586,6 +1587,8 @@ public class MonitorFlowTools
             };
         }
 
+        // The read doesn't observe cancellation, so a monitor stopped or replaced during it must not go on to merge.
+        cancellationToken.ThrowIfCancellationRequested();
         if (MonitorTransitions.StatusMatches(state, status))
             return null;
 

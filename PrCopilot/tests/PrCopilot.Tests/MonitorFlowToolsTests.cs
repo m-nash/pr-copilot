@@ -422,6 +422,40 @@ public class MonitorFlowToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task PrMonitorNextStep_MergeChoice_CancelledDuringRecheck_DoesNotMerge()
+    {
+        _gh.PauseMergeRequests();
+        _gh.ReleaseMergeRequests();
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        var state = ArrangeApprovedPrompt(owner, releasePrInfo: false);
+        using var session = new MonitorSession { State = state };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var step = new MonitorFlowTools().PrMonitorNextStep(monitorId, "user_chose", choice: "merge",
+            server: new FakeElicitationMcpServer(), cancellationToken: cancellation.Token);
+
+        try
+        {
+            await _gh.WaitForPrInfoRequestsAsync(owner, "repo", 1);
+            cancellation.Cancel();
+            _gh.ReleaseStartupRequests();
+            using var response = JsonDocument.Parse(await step.WaitAsync(TimeSpan.FromSeconds(10)));
+
+            Assert.Equal("stop", response.RootElement.GetProperty("action").GetString());
+            Assert.DoesNotContain(_gh.ReadRequests(), request => request is ["pr", "merge", ..]);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            _gh.ReleaseStartupRequests();
+            await Record.ExceptionAsync(() => step.WaitAsync(TimeSpan.FromSeconds(3)));
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Fact]
     public async Task PrMonitorNextStep_Ready_RefreshResolvesNoThreads()
     {
         const string bot = "copilot-pull-request-reviewer[bot]";
