@@ -72,6 +72,32 @@ public static class PrStatusFetcher
     }
 
     /// <summary>
+    /// Reads everything a poll needs about a PR without changing the monitor state. A merged PR returns only its info.
+    /// Polls also resolve threads that need no further reply; re-checks before re-showing a prompt or merging pass
+    /// <paramref name="cleanUpThreads"/> false, because they must not write to GitHub before the user answers.
+    /// </summary>
+    public static async Task<PrStatus> FetchStatusAsync(string owner, string repo, int prNumber, string prAuthor, string currentUser, bool cleanUpThreads = true)
+    {
+        var info = await FetchPrInfoAsync(owner, repo, prNumber);
+        if (info.IsMerged)
+            return new PrStatus { Info = info };
+
+        var checks = await FetchCheckRunsAsync(owner, repo, info.HeadSha);
+        var reviews = await FetchReviewsAsync(owner, repo, prNumber, info.HeadSha);
+        var comments = cleanUpThreads
+            ? await FetchAndCleanUnresolvedCommentsAsync(owner, repo, prNumber, prAuthor, currentUser, reviews.Approvals)
+            : await FetchUnresolvedCommentsAsync(owner, repo, prNumber, prAuthor, currentUser);
+        return new PrStatus
+        {
+            Info = info,
+            Checks = checks,
+            Reviews = reviews,
+            NeedsAction = comments.Where(c => !c.IsWaitingForReply).ToList(),
+            WaitingForReply = comments.Where(c => c.IsWaitingForReply).ToList()
+        };
+    }
+
+    /// <summary>
     /// Fetches check runs with filtering, dedup, and legacy status merge.
     /// Matches the exact GitHub PR UI counts.
     /// </summary>
@@ -124,7 +150,10 @@ public static class PrStatusFetcher
                     Conclusion = conclusion,
                     Reason = outputTitle,
                     Url = cr.TryGetProperty("details_url", out var u) ? u.GetString() ?? "" : "",
-                    ExternalId = externalId
+                    ExternalId = externalId,
+                    CompletedAt = cr.TryGetProperty("completed_at", out var completed) && completed.ValueKind == JsonValueKind.String
+                        ? DateTime.Parse(completed.GetString()!, null, System.Globalization.DateTimeStyles.RoundtripKind)
+                        : null
                 });
             }
         }
@@ -198,9 +227,12 @@ public static class PrStatusFetcher
 
         var approvals = new List<ReviewInfo>();
         var staleApprovals = new List<ReviewInfo>();
+        var changesRequested = new List<ReviewInfo>();
 
         foreach (var (user, (state, commitId, submittedAt)) in verdictByUser)
         {
+            if (state == "CHANGES_REQUESTED")
+                changesRequested.Add(new ReviewInfo { Author = user, State = state, SubmittedAt = submittedAt });
             if (state != "APPROVED")
                 continue;
 
@@ -217,7 +249,7 @@ public static class PrStatusFetcher
             }
         }
 
-        return new ReviewResult { Approvals = approvals, StaleApprovals = staleApprovals, AllReviewAuthors = allAuthors };
+        return new ReviewResult { Approvals = approvals, StaleApprovals = staleApprovals, ChangesRequested = changesRequested, AllReviewAuthors = allAuthors };
     }
 
     /// <summary>

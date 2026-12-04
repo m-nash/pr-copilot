@@ -284,6 +284,9 @@ public class MonitorFlowToolsTests : IDisposable
     {
         var owner = $"fixture-{Guid.NewGuid():N}";
         var monitorId = $"pr-{owner}-repo-42";
+        // The flow already resolved "first" and an approval arrived since; neither makes the prompt about "second" stale.
+        ServePrStatus(owner, reviews: """[{"user":{"login":"approver"},"state":"APPROVED","commit_id":"fixture-sha"}]""",
+            threads: [ReviewThread("second", body: "Preserve the completion marker")]);
         var state = CreateCommentState(owner);
         state.CurrentState = MonitorStateId.ExecutingTask;
         var prompt = MonitorTransitions.ProcessEvent(state, "task_complete", null, null);
@@ -291,7 +294,7 @@ public class MonitorFlowToolsTests : IDisposable
         using var session = new MonitorSession { State = state };
         Assert.True(sessions.TryAdd(monitorId, session));
         var server = new FakeElicitationMcpServer("Continue with our previous plan");
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
         try
         {
@@ -315,7 +318,7 @@ public class MonitorFlowToolsTests : IDisposable
             Assert.Contains("Continue with our previous plan", pending.GetProperty("instructions").GetString()!);
             Assert.Single(server.Elicitations);
             Assert.Single(server.Requests);
-            Assert.Empty(_gh.ReadRequests());
+            AssertNoGitHubWrites();
         }
         finally
         {
@@ -326,10 +329,232 @@ public class MonitorFlowToolsTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task PrMonitorNextStep_Ready_NewReviewThreadReplacesStaleApprovedPrompt(bool monitorAll)
+    {
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        var state = ArrangeApprovedPrompt(owner, threads: [ReviewThread("late-thread", "late-reviewer")]);
+        using var session = new MonitorSession { State = state };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        var server = new FakeElicitationMcpServer("handle_myself");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            using var response = JsonDocument.Parse(await new MonitorFlowTools().PrMonitorNextStep(
+                monitorAll ? "all" : monitorId, "ready", server: server, cancellationToken: cancellation.Token));
+
+            Assert.Empty(server.Elicitations.Select(elicitation => elicitation.Message));
+            Assert.Equal("explain_comment", response.RootElement.GetProperty("task").GetString());
+            Assert.Equal("late-thread", response.RootElement.GetProperty("context").GetProperty("id").GetString());
+            Assert.Equal(["late-thread"], state.UnresolvedComments.Select(comment => comment.Id));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PrMonitorNextStep_Ready_ResolvedThreadReplacesStaleCommentPrompt(bool monitorAll)
+    {
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        ServePrStatus(owner, threads: [ReviewThread("first")]);
+        var state = CreateCommentState(owner);
+        state.CurrentState = MonitorStateId.ExecutingTask;
+        MonitorTransitions.ProcessEvent(state, "task_complete", null, null);
+        using var session = new MonitorSession { State = state };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        var server = new FakeElicitationMcpServer("handle_myself");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            using var response = JsonDocument.Parse(await new MonitorFlowTools().PrMonitorNextStep(
+                monitorAll ? "all" : monitorId, "ready", server: server, cancellationToken: cancellation.Token));
+
+            Assert.Empty(server.Elicitations.Select(elicitation => elicitation.Message));
+            Assert.Equal("explain_comment", response.RootElement.GetProperty("task").GetString());
+            Assert.Equal("first", response.RootElement.GetProperty("context").GetProperty("id").GetString());
+        }
+        finally
+        {
+            cancellation.Cancel();
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Theory]
+    [InlineData("merge")]
+    [InlineData("merge_admin")]
+    public async Task PrMonitorNextStep_MergeChoice_PrChangedSincePrompt_PromptsInsteadOfMerging(string choice)
+    {
+        _gh.PauseMergeRequests();
+        _gh.ReleaseMergeRequests();
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        var state = ArrangeApprovedPrompt(owner, threads: [ReviewThread("late-thread", "late-reviewer")]);
+        using var session = new MonitorSession { State = state };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            using var response = JsonDocument.Parse(await new MonitorFlowTools().PrMonitorNextStep(
+                monitorId, "user_chose", choice: choice, server: new FakeElicitationMcpServer(), cancellationToken: cancellation.Token));
+
+            Assert.DoesNotContain(_gh.ReadRequests(), request => request is ["pr", "merge", ..]);
+            Assert.Equal("explain_comment", response.RootElement.GetProperty("task").GetString());
+            Assert.Equal("late-thread", response.RootElement.GetProperty("context").GetProperty("id").GetString());
+        }
+        finally
+        {
+            cancellation.Cancel();
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Theory]
+    [InlineData("merge")]
+    [InlineData("merge_admin")]
+    public async Task PrMonitorNextStep_MergeChoice_NewChangeRequest_PromptsInsteadOfMerging(string choice)
+    {
+        _gh.PauseMergeRequests();
+        _gh.ReleaseMergeRequests();
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        var state = ArrangeApprovedPrompt(owner,
+            reviews: "[" + ApproverReview + """,{"user":{"login":"blocker"},"state":"CHANGES_REQUESTED","commit_id":"fixture-sha"}]""");
+        using var session = new MonitorSession { State = state };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        var server = new FakeElicitationMcpServer("handle_myself");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            await new MonitorFlowTools().PrMonitorNextStep(monitorId, "user_chose", choice: choice, server: server, cancellationToken: cancellation.Token);
+
+            Assert.DoesNotContain(_gh.ReadRequests(), request => request is ["pr", "merge", ..]);
+            Assert.Contains("Changes requested by blocker", Assert.Single(server.Elicitations).Message);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Fact]
+    public async Task PrMonitorNextStep_MergeChoice_CancelledDuringRecheck_DoesNotMerge()
+    {
+        _gh.PauseMergeRequests();
+        _gh.ReleaseMergeRequests();
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        var state = ArrangeApprovedPrompt(owner, releasePrInfo: false);
+        using var session = new MonitorSession { State = state };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var step = new MonitorFlowTools().PrMonitorNextStep(monitorId, "user_chose", choice: "merge",
+            server: new FakeElicitationMcpServer(), cancellationToken: cancellation.Token);
+
+        try
+        {
+            await _gh.WaitForPrInfoRequestsAsync(owner, "repo", 1);
+            cancellation.Cancel();
+            _gh.ReleaseStartupRequests();
+            using var response = JsonDocument.Parse(await step.WaitAsync(TimeSpan.FromSeconds(10)));
+
+            Assert.Equal("stop", response.RootElement.GetProperty("action").GetString());
+            Assert.DoesNotContain(_gh.ReadRequests(), request => request is ["pr", "merge", ..]);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            _gh.ReleaseStartupRequests();
+            await Record.ExceptionAsync(() => step.WaitAsync(TimeSpan.FromSeconds(3)));
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Fact]
+    public async Task PrMonitorNextStep_Ready_RefreshResolvesNoThreads()
+    {
+        const string bot = "copilot-pull-request-reviewer[bot]";
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        ServePrStatus(owner, threads: [ReviewThread("bot-thread", bot, replies: 1, lastReplyAuthor: "fixture-author")]);
+        var state = new MonitorState
+        {
+            Owner = owner,
+            Repo = "repo",
+            PrNumber = 42,
+            SessionFolder = _gh.DirectoryPath,
+            HeadBranch = "fixture",
+            BaseBranch = "main",
+            HeadSha = "fixture-sha",
+            PrAuthor = "fixture-author",
+            CurrentUser = "fixture-author",
+            // Polls resolve bot threads the author answered; this one is still open, as when a poll's resolve fails.
+            WaitingForReplyComments = [new CommentInfo { Id = "bot-thread", Author = bot, Body = "Please fix", IsWaitingForReply = true, ReplyCount = 1 }]
+        };
+        var prompt = MonitorTransitions.BuildTerminalAction(state, TerminalStateType.CiCancelled);
+        using var session = new MonitorSession { State = state };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        var server = new FakeElicitationMcpServer("handle_myself");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            await new MonitorFlowTools().PrMonitorNextStep(monitorId, "ready", server: server, cancellationToken: cancellation.Token);
+
+            Assert.Equal(prompt.Question, Assert.Single(server.Elicitations).Message);
+            AssertNoGitHubWrites();
+        }
+        finally
+        {
+            cancellation.Cancel();
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Theory]
+    [InlineData("""[{"name":"build","status":"completed","conclusion":"failure","completed_at":"2026-12-04T17:00:00Z"}]""", "[]",
+        """[{"name":"build","status":"completed","conclusion":"failure","completed_at":"2026-12-04T19:00:00Z"}]""", "[]")]
+    [InlineData("[]", """[{"state":"failure"}]""", "[]", """[{"state":"success"}]""")]
+    public async Task IsPendingPromptCurrent_CiFailureChangedUnderTheSameName_IsStale(
+        string checkRunsBefore, string statusesBefore, string checkRunsAfter, string statusesAfter)
+    {
+        ServePrStatus("owner", checkRuns: checkRunsBefore, statuses: statusesBefore);
+        var state = new MonitorState { Owner = "owner", Repo = "repo", PrNumber = 42, PrAuthor = "fixture-author", CurrentUser = "fixture-author" };
+        state.ApplyStatus(await PrStatusFetcher.FetchStatusAsync("owner", "repo", 42, state.PrAuthor, state.CurrentUser));
+        state.CurrentState = MonitorStateId.AwaitingUser;
+        state.CiFailureFlow = CiFailureFlowState.InvestigationResults;
+        ServePrStatus("owner", checkRuns: checkRunsAfter, statuses: statusesAfter);
+
+        var status = await PrStatusFetcher.FetchStatusAsync("owner", "repo", 42, state.PrAuthor, state.CurrentUser);
+
+        Assert.False(MonitorTransitions.IsPendingPromptCurrent(state, status));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task PrMonitorNextStep_MergeConflictTargetMerge_DelegatesWithoutGitHubWrites(bool monitorAll)
     {
         var owner = $"fixture-{Guid.NewGuid():N}";
         var monitorId = $"pr-{owner}-repo-42";
+        ServePrStatus(owner, prInfo: ConflictPrInfo);
         var state = new MonitorState
         {
             Owner = owner,
@@ -338,7 +563,7 @@ public class MonitorFlowToolsTests : IDisposable
             SessionFolder = _gh.DirectoryPath,
             HeadBranch = "feature/conflict-fix",
             BaseBranch = "release",
-            HeadSha = "original-head",
+            HeadSha = "fixture-sha",
             HasMergeConflict = true
         };
         var prompt = MonitorTransitions.BuildTerminalAction(state, TerminalStateType.MergeConflict);
@@ -346,7 +571,7 @@ public class MonitorFlowToolsTests : IDisposable
         using var session = new MonitorSession { State = state };
         Assert.True(sessions.TryAdd(monitorId, session));
         var server = new FakeElicitationMcpServer("merge_target_branch", "stop");
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
         try
         {
@@ -373,11 +598,11 @@ public class MonitorFlowToolsTests : IDisposable
             var context = response.RootElement.GetProperty("context");
             Assert.Equal("feature/conflict-fix", context.GetProperty("headBranch").GetString());
             Assert.Equal("release", context.GetProperty("baseBranch").GetString());
-            Assert.Equal("original-head", context.GetProperty("headSha").GetString());
+            Assert.Equal("fixture-sha", context.GetProperty("headSha").GetString());
             Assert.Equal(MonitorStateId.ExecutingTask, state.CurrentState);
             Assert.Single(server.Elicitations);
             Assert.Empty(server.Requests);
-            Assert.Empty(_gh.ReadRequests());
+            AssertNoGitHubWrites();
         }
         finally
         {
@@ -392,6 +617,7 @@ public class MonitorFlowToolsTests : IDisposable
     {
         var owner = $"fixture-{Guid.NewGuid():N}";
         var monitorId = $"pr-{owner}-repo-42";
+        ServePrStatus(owner, prInfo: ConflictPrInfo);
         var state = new MonitorState
         {
             Owner = owner,
@@ -400,6 +626,7 @@ public class MonitorFlowToolsTests : IDisposable
             SessionFolder = _gh.DirectoryPath,
             HeadBranch = "feature/conflict-fix",
             BaseBranch = "release",
+            HeadSha = "fixture-sha",
             HasMergeConflict = true
         };
         MonitorTransitions.BuildTerminalAction(state, TerminalStateType.MergeConflict);
@@ -407,7 +634,7 @@ public class MonitorFlowToolsTests : IDisposable
         using var session = new MonitorSession { State = state };
         Assert.True(sessions.TryAdd(monitorId, session));
         var server = new FakeElicitationMcpServer("rebase and run the focused tests");
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
         try
         {
@@ -423,7 +650,7 @@ public class MonitorFlowToolsTests : IDisposable
             Assert.Contains("push_completed", instructions);
             Assert.Single(server.Elicitations);
             Assert.Single(server.Requests);
-            Assert.Empty(_gh.ReadRequests());
+            AssertNoGitHubWrites();
             Assert.Equal(MonitorStateId.ExecutingTask, state.CurrentState);
         }
         finally
@@ -485,7 +712,7 @@ public class MonitorFlowToolsTests : IDisposable
             {
                 replacement = tools.PrMonitorNextStep(monitorAll ? "all" : monitorId, "ready", server: replacementServer);
             }
-            using var response = JsonDocument.Parse(await replacement.WaitAsync(TimeSpan.FromSeconds(3)));
+            using var response = JsonDocument.Parse(await replacement.WaitAsync(TimeSpan.FromSeconds(10)));
 
             Assert.Equal("interpret_freeform", response.RootElement.GetProperty("task").GetString());
             Assert.Contains("Second comment", Assert.Single(replacementServer.Elicitations).Message);
@@ -494,7 +721,7 @@ public class MonitorFlowToolsTests : IDisposable
             Assert.False(state.PendingResolveAfterAddress);
             Assert.Equal("Original recommendation", state.LastRecommendation);
             var requests = _gh.ReadRequests();
-            Assert.Equal(2, requests.Count);
+            Assert.Equal(2, requests.Count(IsGitHubWrite));
             Assert.Single(requests, request => request.Any(argument => argument.Contains("resolveReviewThread", StringComparison.Ordinal)));
             Assert.Single(requests, request => request.Any(argument => argument.EndsWith("/replies", StringComparison.Ordinal)));
         }
@@ -558,12 +785,17 @@ public class MonitorFlowToolsTests : IDisposable
         var owner = $"fixture-{Guid.NewGuid():N}";
         var firstId = $"pr-{owner}-first-repo-42";
         var secondId = $"pr-{owner}-second-repo-42";
+        ServePrStatus(owner, prInfo: ConflictPrInfo);
         var firstState = new MonitorState
         {
             Owner = owner,
             Repo = "first-repo",
             PrNumber = 42,
-            SessionFolder = _gh.DirectoryPath
+            SessionFolder = _gh.DirectoryPath,
+            HeadBranch = "feature/conflict-fix",
+            BaseBranch = "release",
+            HeadSha = "fixture-sha",
+            HasMergeConflict = true
         };
         var prompt = MonitorTransitions.BuildTerminalAction(firstState, TerminalStateType.MergeConflict);
         var secondState = CreateCommentState(owner);
@@ -589,7 +821,7 @@ public class MonitorFlowToolsTests : IDisposable
         var combined = tools.PrMonitorNextStep("all", "ready", server: server, cancellationToken: cancellation.Token);
         try
         {
-            await elicited.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await elicited.Task.WaitAsync(TimeSpan.FromSeconds(10));
             if (stopRemaining)
                 tools.PrMonitorStop(secondId);
             if (disposeMember)
@@ -614,7 +846,7 @@ public class MonitorFlowToolsTests : IDisposable
             Assert.False(cancellation.IsCancellationRequested);
             Assert.Single(server.Elicitations);
             Assert.Empty(server.Requests);
-            Assert.Empty(_gh.ReadRequests());
+            AssertNoGitHubWrites();
         }
         finally
         {
@@ -867,13 +1099,18 @@ public class MonitorFlowToolsTests : IDisposable
         _gh.PauseMergeRequests();
         var owner = $"fixture-{Guid.NewGuid():N}";
         var monitorId = $"pr-{owner}-repo-42";
+        ServePrStatus(owner, threads: [ReviewThread("waiting", replies: 1, lastReplyAuthor: "fixture-author", body: "Old waiting thread")]);
         var state = new MonitorState
         {
             Owner = owner,
             Repo = "repo",
             PrNumber = 42,
             SessionFolder = _gh.DirectoryPath,
-            WaitingForReplyComments = [new CommentInfo { Id = "waiting", Author = "reviewer", Body = "Old waiting thread" }]
+            HeadSha = "fixture-sha",
+            BaseBranch = "main",
+            PrAuthor = "fixture-author",
+            CurrentUser = "fixture-author",
+            WaitingForReplyComments = [new CommentInfo { Id = "waiting", Author = "reviewer", Body = "Old waiting thread", IsWaitingForReply = true, ReplyCount = 1 }]
         };
         MonitorTransitions.BuildTerminalAction(state, TerminalStateType.ApprovedCiGreen);
         using var session = new MonitorSession { State = state };
@@ -904,7 +1141,7 @@ public class MonitorFlowToolsTests : IDisposable
             Assert.Empty(replacementServer.Requests);
             Assert.Null(state.PendingAction);
             Assert.Null(state.ActiveWaitingComment);
-            Assert.Single(_gh.ReadRequests());
+            Assert.Single(_gh.ReadRequests(), IsGitHubWrite);
         }
         finally
         {
@@ -1094,12 +1331,17 @@ public class MonitorFlowToolsTests : IDisposable
         _gh.ReleaseMergeRequests();
         var owner = $"fixture-{Guid.NewGuid():N}";
         var monitorId = $"pr-{owner}-repo-42";
+        ServePrStatus(owner,
+            checkRuns: """[{"name":"build","status":"completed","conclusion":"success"},{"name":"test","status":"completed","conclusion":"success"},{"name":"lint","status":"completed","conclusion":"success"}]""",
+            reviews: """[{"user":{"login":"approver"},"state":"APPROVED","commit_id":"fixture-sha"}]""");
         var state = new MonitorState
         {
             Owner = owner,
             Repo = "repo",
             PrNumber = 42,
             SessionFolder = _gh.DirectoryPath,
+            HeadSha = "fixture-sha",
+            BaseBranch = "main",
             Checks = new CheckRunCounts { Passed = 3, Total = 3 },
             Approvals = [new ReviewInfo { Author = "approver", State = "APPROVED" }]
         };
@@ -1120,12 +1362,62 @@ public class MonitorFlowToolsTests : IDisposable
 
             Assert.Equal("auto", start.RootElement.GetProperty("mode").GetString());
             Assert.Equal("merged", response.RootElement.GetProperty("action").GetString());
-            Assert.Contains(_gh.ReadRequests(), request => request is ["pr", "merge", "42", "--squash", "--repo", _]);
+            Assert.Contains(_gh.ReadRequests(), request => request is ["pr", "merge", "42", "--squash", "--repo", _, ..]);
             Assert.Empty(server.Elicitations);
             Assert.Equal(monitorAll, !sessions.ContainsKey(monitorId));
         }
         finally
         {
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Fact]
+    public async Task PrMonitorStart_AutoMode_HandoffSkipsFlowCommentResolvedMeanwhile()
+    {
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        ServePrStatus(owner, threads: [ReviewThread("first", body: "First comment")]);
+        var state = new MonitorState
+        {
+            Owner = owner,
+            Repo = "repo",
+            PrNumber = 42,
+            SessionFolder = _gh.DirectoryPath,
+            HeadBranch = "fixture",
+            BaseBranch = "main",
+            HeadSha = "fixture-sha",
+            PrAuthor = "fixture-author",
+            CurrentUser = "fixture-author",
+            CurrentState = MonitorStateId.ExecutingTask,
+            CommentFlow = CommentFlowState.ExplainAllIterating,
+            LastRecommendation = "Rename it",
+            UnresolvedComments =
+            [
+                new CommentInfo { Id = "first", Author = "reviewer", AuthorAssociation = "MEMBER", Body = "First comment", RestCommentId = 1 },
+                new CommentInfo { Id = "second", Author = "reviewer", AuthorAssociation = "MEMBER", Body = "Second comment", RestCommentId = 2 }
+            ]
+        };
+        MonitorTransitions.ProcessEvent(state, "task_complete", null, null);
+        var sessions = GetSessions();
+        using var session = new MonitorSession { State = state };
+        Assert.True(sessions.TryAdd(monitorId, session));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            var tools = new MonitorFlowTools();
+            await tools.PrMonitorStart(owner, "repo", 42, _gh.DirectoryPath, mode: "auto");
+            using var response = JsonDocument.Parse(await tools.PrMonitorNextStep(
+                monitorId, "ready", server: new FakeElicitationMcpServer(), cancellationToken: cancellation.Token));
+
+            Assert.Equal("auto_address_comments", response.RootElement.GetProperty("task").GetString());
+            Assert.Equal(["first"], response.RootElement.GetProperty("context").GetProperty("comments").EnumerateArray()
+                .Select(comment => comment.GetProperty("comment_id").GetString()));
+        }
+        finally
+        {
+            cancellation.Cancel();
             sessions.TryRemove(monitorId, out _);
         }
     }
@@ -1492,7 +1784,8 @@ public class MonitorFlowToolsTests : IDisposable
     {
         _gh.PauseMergeRequests();
         _gh.ReleaseMergeRequests();
-        var state = new MonitorState { Owner = "owner", Repo = "repo", PrNumber = 42, SessionFolder = _gh.DirectoryPath, HeadSha = "evaluated-sha" };
+        ServePrStatus("owner", prInfo: FixturePrInfo.Replace("fixture-sha", "evaluated-sha"));
+        var state = new MonitorState { Owner = "owner", Repo = "repo", PrNumber = 42, SessionFolder = _gh.DirectoryPath, HeadSha = "evaluated-sha", BaseBranch = "main" };
 
         var action = await ExecuteAutoActionAsync(state, new MonitorAction { Action = "auto_execute", Task = "merge_pr" });
 
@@ -1621,6 +1914,67 @@ public class MonitorFlowToolsTests : IDisposable
         };
         var task = (Task<bool>)method.Invoke(null, [server, state, action, CancellationToken.None])!;
         return await task;
+    }
+
+    private const string FixturePrInfo = """{"title":"Fixture PR","body":"","sha":"fixture-sha","head_branch":"fixture","base_branch":"main","url":"https://github.com/owner/repo/pull/42","author":"fixture-author","mergeable":true,"mergeable_state":"clean","state":"open","merged":false}""";
+
+    private const string ConflictPrInfo = """{"title":"Fixture PR","body":"","sha":"fixture-sha","head_branch":"feature/conflict-fix","base_branch":"release","url":"https://github.com/owner/repo/pull/42","author":"fixture-author","mergeable":false,"mergeable_state":"dirty","state":"open","merged":false}""";
+
+    private static bool IsGitHubWrite(string[] request) =>
+        request.Contains("POST") || request.Contains("PATCH") || request is ["pr", ..] ||
+        request.Any(argument => argument.Contains("mutation", StringComparison.Ordinal));
+
+    private void AssertNoGitHubWrites() => Assert.DoesNotContain(_gh.ReadRequests(), IsGitHubWrite);
+
+    /// <summary>Serves everything a poll reads for PR 42 at fixture-sha. Threads are GraphQL reviewThread nodes.</summary>
+    private void ServePrStatus(string owner, string prInfo = FixturePrInfo, string checkRuns = "[]", string reviews = "[]",
+        string statuses = "[]", bool releasePrInfo = true, params string[] threads)
+    {
+        _gh.PauseStartupRequests();
+        _gh.CompleteStartupSuccessfully();
+        _gh.RespondToPrInfo(prInfo);
+        if (releasePrInfo)
+            _gh.ReleaseStartupRequests();
+        _gh.RespondToPages($"repos/{owner}/repo/commits/fixture-sha/check-runs", """{"check_runs":""" + checkRuns + "}");
+        _gh.RespondToPages($"repos/{owner}/repo/commits/fixture-sha/status", """{"statuses":""" + statuses + "}");
+        _gh.RespondToPages($"repos/{owner}/repo/pulls/42/reviews", reviews);
+        _gh.RespondToPages("graphql",
+            """{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"c"},"nodes":[""" +
+            string.Join(",", threads) + "]}}}}}");
+    }
+
+    private static string ReviewThread(string id, string author = "reviewer", int replies = 0, string? lastReplyAuthor = null, string body = "Please fix") => $$$"""
+        {"id":"{{{id}}}","isResolved":false,"isOutdated":false,
+         "comments":{"totalCount":{{{replies + 1}}},"nodes":[{"databaseId":7,"author":{"login":"{{{author}}}"},"authorAssociation":"MEMBER","body":"{{{body}}}","url":"https://github.com/owner/repo/pull/42","path":"src/File.cs","line":1}]},
+         "lastReply":{"nodes":[{"author":{"login":"{{{lastReplyAuthor ?? author}}}"},"authorAssociation":"MEMBER","createdAt":"2026-12-04T18:32:00Z"}]}}
+        """;
+
+    private const string ApproverReview = """{"user":{"login":"approver"},"state":"APPROVED","commit_id":"fixture-sha"}""";
+
+    /// <summary>The approved-and-green prompt is waiting; GitHub now serves the given reviews and threads.</summary>
+    private MonitorState ArrangeApprovedPrompt(string owner, string reviews = "[" + ApproverReview + "]", bool releasePrInfo = true, params string[] threads)
+    {
+        ServePrStatus(owner,
+            checkRuns: """[{"name":"build","status":"completed","conclusion":"success"}]""",
+            reviews: reviews,
+            releasePrInfo: releasePrInfo,
+            threads: threads);
+        var state = new MonitorState
+        {
+            Owner = owner,
+            Repo = "repo",
+            PrNumber = 42,
+            SessionFolder = _gh.DirectoryPath,
+            HeadBranch = "fixture",
+            BaseBranch = "main",
+            HeadSha = "fixture-sha",
+            PrAuthor = "fixture-author",
+            CurrentUser = "fixture-author",
+            Checks = new CheckRunCounts { Passed = 1, Total = 1 },
+            Approvals = [new ReviewInfo { Author = "approver", State = "APPROVED" }]
+        };
+        MonitorTransitions.BuildTerminalAction(state, TerminalStateType.ApprovedCiGreen);
+        return state;
     }
 
     private static ConcurrentDictionary<string, MonitorSession> GetSessions()

@@ -12,4 +12,7 @@ public class FailedCheckInfo
     public string Reason { get; set; } = "";
     public string Url { get; set; } = "";
     public string? ExternalId { get; set; }
+
+    /// <summary>When this run of the check finished; a rerun that fails again keeps the name but finishes later.</summary>
+    public DateTime? CompletedAt { get; set; }
 }

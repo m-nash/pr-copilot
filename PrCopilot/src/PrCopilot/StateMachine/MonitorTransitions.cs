@@ -328,6 +328,84 @@ public static class MonitorTransitions
         };
     }
 
+    /// <summary>
+    /// Whether a prompt left waiting for the user still describes the PR as just read. A top-level prompt was built
+    /// from the last poll, so any change a poll would see makes it stale. A prompt inside a flow depends only on what
+    /// it is about, because the flow's own replies, resolves, and pushes change the rest of the PR.
+    /// </summary>
+    internal static bool IsPendingPromptCurrent(MonitorState state, PrStatus status)
+    {
+        if (status.Info.IsMerged)
+            return false;
+        if (state.ActiveWaitingComment is { } waiting)
+            return IsThreadUnchanged(waiting, status);
+        if (state.CiFailureFlow == CiFailureFlowState.InvestigationResults)
+        {
+            // Legacy commit status failures only show up in the count.
+            return string.Equals(state.HeadSha, status.Info.HeadSha, StringComparison.OrdinalIgnoreCase) &&
+                state.Checks.Failed == status.Checks.Counts.Failed &&
+                FailureRuns(state.FailedChecks) == FailureRuns(status.Checks.Failures);
+        }
+        if (state.CommentFlow is not (CommentFlowState.None or CommentFlowState.MultiCommentPrompt))
+            return PromptComments(state).All(comment => IsThreadUnchanged(comment, status));
+        return StatusMatches(state, status);
+    }
+
+    /// <summary>Whether a poll would see the PR exactly as the monitor state last recorded it.</summary>
+    internal static bool StatusMatches(MonitorState state, PrStatus status) =>
+        !status.Info.IsMerged &&
+        StatusFingerprint(state.HeadSha, state.BaseBranch, state.HasMergeConflict, state.Checks, state.FailedChecks,
+            state.Approvals, state.StaleApprovals, state.ChangesRequested, state.UnresolvedComments, state.WaitingForReplyComments) ==
+        StatusFingerprint(status.Info.HeadSha, status.Info.BaseBranch, status.HasMergeConflict, status.Checks.Counts,
+            status.Checks.Failures, status.Reviews.Approvals, status.Reviews.StaleApprovals, status.Reviews.ChangesRequested,
+            status.NeedsAction, status.WaitingForReply);
+
+    /// <summary>Drop a prompt the PR has moved past, with any flow it belonged to, before the PR is evaluated again.</summary>
+    internal static MonitorAction DiscardPendingPrompt(MonitorState state)
+    {
+        state.AutoModeSwitchPending = false;
+        state.CurrentCommentIndex = 0;
+        return state.RememberAction(TransitionToPolling(state));
+    }
+
+    private static string StatusFingerprint(string headSha, string baseBranch, bool hasMergeConflict, CheckRunCounts checks,
+        IEnumerable<FailedCheckInfo> failures, IEnumerable<ReviewInfo> approvals, IEnumerable<ReviewInfo> staleApprovals,
+        IEnumerable<ReviewInfo> changesRequested, IEnumerable<CommentInfo> needsAction, IEnumerable<CommentInfo> waitingForReply) =>
+        string.Join("|",
+            headSha.ToLowerInvariant(),
+            baseBranch,
+            hasMergeConflict,
+            $"{checks.Passed}/{checks.Failed}/{checks.InProgress}/{checks.Pending}/{checks.Queued}/{checks.Cancelled}/{checks.Total}",
+            FailureRuns(failures),
+            Sorted(approvals.Select(a => a.Author)),
+            Sorted(staleApprovals.Select(a => a.Author)),
+            Sorted(changesRequested.Select(r => r.Author)),
+            Sorted(needsAction.Select(ThreadVersion)),
+            Sorted(waitingForReply.Select(ThreadVersion)));
+
+    private static string FailureRuns(IEnumerable<FailedCheckInfo> checks) => Sorted(checks.Select(c => $"{c.Name}@{c.CompletedAt:O}"));
+
+    // Replies change the count and edits change the body; line numbers are left out because the flow's own pushes move them.
+    private static string ThreadVersion(CommentInfo comment) => $"{comment.Id}:{comment.ReplyCount}:{comment.Body}";
+
+    private static string Sorted(IEnumerable<string> values) => string.Join(",", values.Order(StringComparer.Ordinal));
+
+    private static bool IsThreadUnchanged(CommentInfo comment, PrStatus status) =>
+        status.NeedsAction.Concat(status.WaitingForReply).Any(thread => ThreadVersion(thread) == ThreadVersion(comment));
+
+    // Threads the flow already answered changed on GitHub because of the flow itself, so only the ones it still owes count.
+    // Handing the flow to auto mode batches every comment it still owes, not just the one the prompt shows; posting
+    // retained auto results re-checks each thread itself.
+    private static IEnumerable<CommentInfo> PromptComments(MonitorState state) =>
+        (state.AutoModeSwitchPending && state.AutoMode && state.CommentFlow != CommentFlowState.AutoResultsConfirmation
+            ? state.UnresolvedComments
+            : state.PendingAction?.Context switch
+            {
+                CommentInfo comment => [comment],
+                IEnumerable<CommentInfo> comments => comments,
+                _ => []
+            }).Where(comment => !comment.IsAddressed && !comment.IsWaitingForReply);
+
     private static MonitorAction ProcessTaskComplete(MonitorState state)
     {
         if (state.PendingStaleApprovalNotifications.Count > 0)
@@ -1855,6 +1933,9 @@ public static class MonitorTransitions
             var waitingAuthors = string.Join(", ", state.WaitingForReplyComments.Select(c => c.Author).Distinct());
             question += $" ⚠️ {state.WaitingForReplyComments.Count} unresolved conversation(s) from {waitingAuthors} may block merging (repo policy).";
         }
+
+        if (state.ChangesRequested.Count > 0)
+            question += $" ⚠️ Changes requested by {string.Join(", ", state.ChangesRequested.Select(r => r.Author))}.";
 
         return new MonitorAction
         {
