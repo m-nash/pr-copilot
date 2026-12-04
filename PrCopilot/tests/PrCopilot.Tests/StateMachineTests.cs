@@ -957,6 +957,23 @@ public class StateMachineTests
     }
 
     [Fact]
+    public void IsPendingPromptCurrent_EditedCommentInFlow_IsStale()
+    {
+        var state = CreateState();
+        var comment = MakeComment("second");
+        state.CurrentState = MonitorStateId.AwaitingUser;
+        state.CommentFlow = CommentFlowState.ExplainAllIterating;
+        state.UnresolvedComments = [comment];
+        state.PendingAction = new MonitorAction { Action = "ask_user", Context = comment };
+        var fresh = new CommentInfo { Id = comment.Id, Author = comment.Author, Body = comment.Body, ReplyCount = comment.ReplyCount };
+        Assert.True(MonitorTransitions.IsPendingPromptCurrent(state, new PrStatus { NeedsAction = [fresh] }));
+
+        fresh.Body = "Please fix this, and add a regression test";
+
+        Assert.False(MonitorTransitions.IsPendingPromptCurrent(state, new PrStatus { NeedsAction = [fresh] }));
+    }
+
+    [Fact]
     public void ProcessEvent_Ready_DoesNotRepeatPendingGitHubAction()
     {
         var state = CreateState();

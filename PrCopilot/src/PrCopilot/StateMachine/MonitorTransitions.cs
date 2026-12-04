@@ -381,7 +381,8 @@ public static class MonitorTransitions
 
     private static string CheckNames(IEnumerable<FailedCheckInfo> checks) => Sorted(checks.Select(c => c.Name));
 
-    private static string ThreadVersion(CommentInfo comment) => $"{comment.Id}:{comment.ReplyCount}";
+    // Replies change the count and edits change the body; line numbers are left out because the flow's own pushes move them.
+    private static string ThreadVersion(CommentInfo comment) => $"{comment.Id}:{comment.ReplyCount}:{comment.Body}";
 
     private static string Sorted(IEnumerable<string> values) => string.Join(",", values.Order(StringComparer.Ordinal));
 

@@ -286,7 +286,7 @@ public class MonitorFlowToolsTests : IDisposable
         var monitorId = $"pr-{owner}-repo-42";
         // The flow already resolved "first" and an approval arrived since; neither makes the prompt about "second" stale.
         ServePrStatus(owner, reviews: """[{"user":{"login":"approver"},"state":"APPROVED","commit_id":"fixture-sha"}]""",
-            threads: [ReviewThread("second")]);
+            threads: [ReviewThread("second", body: "Preserve the completion marker")]);
         var state = CreateCommentState(owner);
         state.CurrentState = MonitorStateId.ExecutingTask;
         var prompt = MonitorTransitions.ProcessEvent(state, "task_complete", null, null);
@@ -1049,7 +1049,7 @@ public class MonitorFlowToolsTests : IDisposable
         _gh.PauseMergeRequests();
         var owner = $"fixture-{Guid.NewGuid():N}";
         var monitorId = $"pr-{owner}-repo-42";
-        ServePrStatus(owner, threads: [ReviewThread("waiting", replies: 1, lastReplyAuthor: "fixture-author")]);
+        ServePrStatus(owner, threads: [ReviewThread("waiting", replies: 1, lastReplyAuthor: "fixture-author", body: "Old waiting thread")]);
         var state = new MonitorState
         {
             Owner = owner,
