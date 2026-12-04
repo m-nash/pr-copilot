@@ -57,7 +57,7 @@ When triggered:
 
    Pass `mode="auto"` when the user asks for auto mode (for example, "monitor this PR in auto mode") and `mode="interactive"` when they ask to turn it off. Otherwise omit `mode`, which keeps the current mode. Calling `pr_monitor_start` on a running monitor switches its mode; then reconnect with `ready` as usual.
 
-4. **Start or reconnect**: Call `pr_monitor_next_step(monitor_id, event="ready")`. An idle monitor begins polling; an active monitor resumes its pending task or re-presents its pending prompt. `ready` never marks work complete.
+4. **Start or reconnect**: Call `pr_monitor_next_step(monitor_id, event="ready")`. An idle monitor begins polling; an active monitor resumes its pending task, or re-reads the PR and re-presents its pending prompt unless the PR changed, in which case it handles the PR as it is now. `ready` never marks work complete.
 
 **Do NOT skip step 3 on resume.** The MCP server handles viewer launch automatically — just call `pr_monitor_start` and it will launch or reuse the viewer.
 
@@ -93,7 +93,7 @@ call pr_monitor_next_step(monitor_id, event, data)
 
 ## Freeform Text Input
 
-When a terminal state is detected, the user sees both enum choices and a text input field. If the user types freeform text instead of picking a choice, the **server uses MCP sampling** to classify it:
+Every prompt ends with an **Other (type your request)** choice that opens a text input. If the user types freeform text there, the **server uses MCP sampling** to classify it:
 
 - If the text maps to one of the available choices, the server feeds it directly to the state machine — the agent is never involved.
 - If the text is a custom instruction (or sampling fails to classify it), the agent receives an `interpret_freeform` task.

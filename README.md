@@ -120,7 +120,9 @@ The `pr-monitor` skill activates automatically on:
    - ❌ CI failure → Investigate / Re-run failed / Handle myself
    - ✅ Approved + CI green → Merge / Wait for more approvals
    - ⚠️ Merge conflict → Handle myself
-4. **After your action** — monitoring resumes automatically
+
+   Every prompt also offers **Other (type your request)**, which opens a text box for anything else.
+4. **After your action** — monitoring resumes automatically. A merge re-reads the PR first; if anything changed since the prompt, such as a new review thread, you get a prompt for the PR as it is now instead of the merge.
 
 ### Auto mode
 
@@ -134,7 +136,7 @@ Auto mode is for leaving a PR unattended. Ask for it when you start monitoring, 
 
 Each CI or conflict action runs at most once per commit, and after two automatic pushes in a row without green CI, auto mode asks you. It acts only on threads from the repository's owners, members, and collaborators (and Copilot's reviewer), because anyone can comment on a public PR; other threads come back to you. It stops replying on a thread after two replies and hands it to you. It doesn't re-request reviews from bots, which would loop. Threads it hands back stay with you until someone replies on them.
 
-Starting monitoring again reconnects to an active session but initializes a fresh session after a monitor has stopped. `ready` re-presents a pending prompt or returns `resume_pending_task` with the original action and reconciliation instructions; it never marks work complete or automatically repeats a GitHub write. This also applies to multi-PR monitoring. After pushing a fix, reconnect and report the original task's completion event rather than resetting the monitor or reapplying completed work. Pending actions are retained for the lifetime of the MCP server, not across server restarts.
+Starting monitoring again reconnects to an active session but initializes a fresh session after a monitor has stopped. Before `ready` shows a pending prompt again, it re-reads the PR: a prompt that still describes the PR is re-presented, and otherwise you get a prompt for the PR as it is now. A prompt in the middle of a comment or CI flow counts as changed only when the thread or failing checks it is about changed, so the flow's own replies and pushes don't discard it. A pending task returns `resume_pending_task` with the original action and reconciliation instructions; `ready` never marks work complete or automatically repeats a GitHub write. This also applies to multi-PR monitoring. After pushing a fix, reconnect and report the original task's completion event rather than resetting the monitor or reapplying completed work. Pending actions are retained for the lifetime of the MCP server, not across server restarts.
 
 Concurrent starts for the same PR share one initialization with independently cancelable waits. Canceling a wait does not abort the shared startup, while an already-canceled request creates no work. Reviewer-comment explanations fetch the matching file patch across all PR file pages and use a 4,096-token sampling budget, with one 8,192-token retry if the response JSON is incomplete or invalid. If neither attempt yields a usable explanation, the agent receives the `explain_comment` task instead of an error prompt.
 

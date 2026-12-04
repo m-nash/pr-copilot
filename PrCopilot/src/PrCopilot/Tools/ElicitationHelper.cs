@@ -13,13 +13,16 @@ namespace PrCopilot.Tools;
 /// and processes the results back into state machine choice values.
 /// Bypasses the LLM entirely for user interaction — choices go directly
 /// from the server to the client.
-/// The Copilot CLI natively adds a freeform text input alongside enum choices.
 /// </summary>
 internal static class ElicitationHelper
 {
+    internal const string OtherChoice = "Other (type your request)";
+    internal const string OtherValue = "other";
+
     /// <summary>
     /// Build an enum-only ElicitRequestParams from a MonitorAction.
-    /// The CLI automatically adds a freeform text input alongside the enum.
+    /// The Copilot CLI only offers a typed answer on its own questions and holds MCP servers to the listed options,
+    /// so every prompt ends with an explicit Other choice that asks for the request as text.
     /// </summary>
     internal static ElicitRequestParams BuildElicitRequest(MonitorAction action)
     {
@@ -39,6 +42,8 @@ internal static class ElicitationHelper
             });
         }
 
+        options.Add(new ElicitRequestParams.EnumSchemaOption { Const = OtherValue, Title = OtherChoice });
+
         return new ElicitRequestParams
         {
             Message = action.Question ?? "What would you like to do?",
@@ -57,10 +62,23 @@ internal static class ElicitationHelper
         };
     }
 
+    private static ElicitRequestParams BuildOtherRequest() => new()
+    {
+        Message = "What would you like to do instead?",
+        RequestedSchema = new ElicitRequestParams.RequestSchema
+        {
+            Properties = new Dictionary<string, ElicitRequestParams.PrimitiveSchemaDefinition>
+            {
+                ["response"] = new ElicitRequestParams.StringSchema { Title = "Your request" }
+            },
+            Required = ["response"]
+        }
+    };
+
     /// <summary>
     /// Extract the selected choice from an ElicitResult.
-    /// If the value doesn't match any known enum const, it's freeform text
-    /// from the CLI's built-in text input.
+    /// A value that matches no known enum const is freeform text from a client that doesn't hold
+    /// answers to the listed options.
     /// Returns null if the user declined or cancelled.
     /// </summary>
     internal static ElicitChoiceResult? ExtractElicitResult(ElicitResult result, HashSet<string>? knownConsts = null)
@@ -81,7 +99,7 @@ internal static class ElicitationHelper
             }
         }
 
-        // Check for freeform response field (CLI may use this for typed text)
+        // Freeform text typed after choosing Other
         if (result.Content.TryGetValue("response", out var responseElement))
         {
             var response = responseElement.GetString();
@@ -96,8 +114,8 @@ internal static class ElicitationHelper
     }
 
     /// <summary>
-    /// Elicit a choice from the user via MCP elicitation.
-    /// The CLI natively provides a freeform text input alongside enum choices.
+    /// Elicit a choice from the user via MCP elicitation. Choosing Other asks for the request as text;
+    /// dismissing that text prompt shows the choices again.
     /// Returns a result with Value="handle_myself" if the user declines or cancels.
     /// </summary>
     internal static async Task<ElicitChoiceResult> ElicitChoiceAsync(
@@ -108,7 +126,7 @@ internal static class ElicitationHelper
         var request = BuildElicitRequest(action);
 
         // Build the set of known enum const values for freeform detection
-        var knownConsts = new HashSet<string>();
+        var knownConsts = new HashSet<string> { OtherValue };
         foreach (var choice in action.Choices ?? [])
         {
             knownConsts.Add(MonitorTransitions.ChoiceValueMap.TryGetValue(choice, out var mapped) ? mapped : choice);
@@ -116,8 +134,19 @@ internal static class ElicitationHelper
 
         DebugLogger.Log("Elicitation", $"Eliciting: {action.Question} [{string.Join(", ", action.Choices ?? [])}]");
 
-        var result = await server.ElicitAsync(request, cancellationToken);
-        var elicitResult = ExtractElicitResult(result, knownConsts);
+        ElicitChoiceResult? elicitResult;
+        while (true)
+        {
+            var result = await server.ElicitAsync(request, cancellationToken);
+            elicitResult = ExtractElicitResult(result, knownConsts);
+            if (elicitResult?.Value != OtherValue)
+                break;
+
+            elicitResult = ExtractElicitResult(await server.ElicitAsync(BuildOtherRequest(), cancellationToken));
+            if (elicitResult != null)
+                break;
+            DebugLogger.Log("Elicitation", "No request typed after Other; showing the choices again");
+        }
 
         if (elicitResult is null)
         {

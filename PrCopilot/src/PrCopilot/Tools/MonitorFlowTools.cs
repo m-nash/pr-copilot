@@ -1128,7 +1128,8 @@ public class MonitorFlowTools
             }
 
             // Feed event to state machine
-            var action = MonitorTransitions.ProcessEvent(state, @event, choice, data);
+            var action = (@event == "ready" ? await RefreshPendingPromptAsync(state, cancellationToken) : null)
+                ?? MonitorTransitions.ProcessEvent(state, @event, choice, data);
             DebugLogger.Log("NextStep", $"State machine returned: action={action.Action}, task={action.Task ?? "null"}");
 
             // Core loop: handle auto_execute, polling, and elicitation before returning to agent.
@@ -1365,10 +1366,10 @@ public class MonitorFlowTools
             try
             {
                 var previousHeadSha = state.HeadSha;
-                var prInfo = await PrStatusFetcher.FetchPrInfoAsync(state.Owner, state.Repo, state.PrNumber);
+                var status = await FetchStatusAsync(state);
 
                 // Check if PR has been merged (by us or someone else)
-                if (prInfo.IsMerged)
+                if (status.Info.IsMerged)
                 {
                     DebugLogger.Log("PollLoop", $"PR #{state.PrNumber} is merged — stopping");
                     var mergedLine = $"STOPPED|{DateTime.Now:hh:mm tt}|🟣 PR #{state.PrNumber} merged successfully";
@@ -1382,24 +1383,9 @@ public class MonitorFlowTools
                     };
                 }
 
-                state.HeadSha = prInfo.HeadSha;
-                state.BaseBranch = prInfo.BaseBranch;
-                state.HasMergeConflict = !prInfo.Mergeable && prInfo.MergeableState == "dirty";
-
-                var checkResult = await PrStatusFetcher.FetchCheckRunsAsync(state.Owner, state.Repo, state.HeadSha);
-                state.Checks = checkResult.Counts;
-                state.FailedChecks = checkResult.Failures;
-
-                var reviewResult = await PrStatusFetcher.FetchReviewsAsync(state.Owner, state.Repo, state.PrNumber, state.HeadSha);
-                state.Approvals = reviewResult.Approvals;
-                state.StaleApprovals = reviewResult.StaleApprovals;
-
-                var allComments = await PrStatusFetcher.FetchAndCleanUnresolvedCommentsAsync(state.Owner, state.Repo, state.PrNumber, state.PrAuthor, state.CurrentUser, reviewResult.Approvals);
-
-                var needsAction = allComments.Where(c => !c.IsWaitingForReply).ToList();
-                var waitingForReply = allComments.Where(c => c.IsWaitingForReply).ToList();
-                state.UnresolvedComments = needsAction;
-                state.WaitingForReplyComments = waitingForReply;
+                state.ApplyStatus(status);
+                var needsAction = status.NeedsAction;
+                var waitingForReply = status.WaitingForReply;
 
                 // Re-request review for reviewers whose comments are all waiting-for-reply.
                 // This catches cases where the session was interrupted before the re-request fired.
@@ -1499,11 +1485,19 @@ public class MonitorFlowTools
     /// Fetches fresh PR data, updates session state, and checks for terminal states.
     /// Returns a MonitorAction if a terminal state (including merged) is detected, null otherwise.
     /// </summary>
-    private static async Task<MonitorAction?> RefreshAndCheckTerminalAsync(MonitorState state, CancellationToken cancellationToken)
-    {
-        var prInfo = await PrStatusFetcher.FetchPrInfoAsync(state.Owner, state.Repo, state.PrNumber);
+    private static async Task<MonitorAction?> RefreshAndCheckTerminalAsync(MonitorState state, CancellationToken cancellationToken) =>
+        await ApplyStatusAndCheckTerminalAsync(state, await FetchStatusAsync(state), cancellationToken);
 
-        if (prInfo.IsMerged)
+    private static Task<PrStatus> FetchStatusAsync(MonitorState state) =>
+        PrStatusFetcher.FetchStatusAsync(state.Owner, state.Repo, state.PrNumber, state.PrAuthor, state.CurrentUser);
+
+    /// <summary>
+    /// Records freshly read PR data the way a poll does and checks for terminal states.
+    /// Returns a MonitorAction if a terminal state (including merged) is detected, null otherwise.
+    /// </summary>
+    private static async Task<MonitorAction?> ApplyStatusAndCheckTerminalAsync(MonitorState state, PrStatus status, CancellationToken cancellationToken)
+    {
+        if (status.Info.IsMerged)
         {
             DebugLogger.Log("PollRefresh", $"PR #{state.PrNumber} is merged");
             var mergedLine = $"STOPPED|{DateTime.Now:hh:mm tt}|🟣 PR #{state.PrNumber} merged successfully";
@@ -1518,26 +1512,9 @@ public class MonitorFlowTools
         }
 
         var previousHeadSha = state.HeadSha;
-        state.HeadSha = prInfo.HeadSha;
-        state.BaseBranch = prInfo.BaseBranch;
-        state.HasMergeConflict = !prInfo.Mergeable && prInfo.MergeableState == "dirty";
+        state.ApplyStatus(status);
 
-        var checkResult = await PrStatusFetcher.FetchCheckRunsAsync(state.Owner, state.Repo, state.HeadSha);
-        state.Checks = checkResult.Counts;
-        state.FailedChecks = checkResult.Failures;
-
-        var reviewResult = await PrStatusFetcher.FetchReviewsAsync(state.Owner, state.Repo, state.PrNumber, state.HeadSha);
-        state.Approvals = reviewResult.Approvals;
-        state.StaleApprovals = reviewResult.StaleApprovals;
-
-        var allComments = await PrStatusFetcher.FetchAndCleanUnresolvedCommentsAsync(state.Owner, state.Repo, state.PrNumber, state.PrAuthor, state.CurrentUser, reviewResult.Approvals);
-
-        var needsAction = allComments.Where(c => !c.IsWaitingForReply).ToList();
-        var waitingForReply = allComments.Where(c => c.IsWaitingForReply).ToList();
-        state.UnresolvedComments = needsAction;
-        state.WaitingForReplyComments = waitingForReply;
-
-        DebugLogger.Log("PollRefresh", $"PR #{state.PrNumber}: {state.Checks.Total} checks ({state.Checks.Failed} failed), {state.Approvals.Count} approvals, {needsAction.Count} needs-action, {waitingForReply.Count} waiting");
+        DebugLogger.Log("PollRefresh", $"PR #{state.PrNumber}: {state.Checks.Total} checks ({state.Checks.Failed} failed), {state.Approvals.Count} approvals, {state.UnresolvedComments.Count} needs-action, {state.WaitingForReplyComments.Count} waiting");
 
         var statusLine = BuildStatusLine(state);
         await File.AppendAllTextAsync(state.LogFile, statusLine + Environment.NewLine, cancellationToken);
@@ -1545,7 +1522,7 @@ public class MonitorFlowTools
         if (MonitorTransitions.ServiceDeferredRerun(state, previousHeadSha) is { } deferredRerun)
             return deferredRerun;
 
-        var terminal = MonitorTransitions.DetectTerminalState(state, needsAction, state.HasMergeConflict);
+        var terminal = MonitorTransitions.DetectTerminalState(state, state.UnresolvedComments, state.HasMergeConflict);
         if (terminal.HasValue)
         {
             DebugLogger.Log("PollRefresh", $"Terminal: {terminal.Value}");
@@ -1553,6 +1530,77 @@ public class MonitorFlowTools
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// A prompt can wait for hours, so before showing it again on reconnect, re-read the PR. Returns null to show the
+    /// prompt as it was, because it still describes the PR or the PR could not be read; otherwise what the PR needs now.
+    /// </summary>
+    private static async Task<MonitorAction?> RefreshPendingPromptAsync(MonitorState state, CancellationToken cancellationToken)
+    {
+        if (state.CurrentState != MonitorStateId.AwaitingUser || state.PendingAction?.Action != "ask_user")
+            return null;
+
+        PrStatus status;
+        try
+        {
+            status = await FetchStatusAsync(state);
+        }
+        catch (Exception ex)
+        {
+            DebugLogger.Log("NextStep", $"Could not re-read PR #{state.PrNumber}; showing the waiting prompt as it was: {ex.Message}");
+            return null;
+        }
+
+        if (MonitorTransitions.IsPendingPromptCurrent(state, status))
+        {
+            DebugLogger.Log("NextStep", "The waiting prompt still describes the PR");
+            return null;
+        }
+
+        DebugLogger.Log("NextStep", $"PR #{state.PrNumber} changed while the prompt waited; evaluating it again");
+        var polling = MonitorTransitions.DiscardPendingPrompt(state);
+        return await ApplyStatusAndCheckTerminalAsync(state, status, cancellationToken) ?? polling;
+    }
+
+    /// <summary>
+    /// A merge choice approves the PR as its prompt showed it, which can be hours old. Re-read the PR first; returns null
+    /// when nothing changed, otherwise what the PR needs now, so nothing the user hasn't seen gets merged.
+    /// </summary>
+    private static async Task<MonitorAction?> RecheckBeforeMergeAsync(MonitorState state, CancellationToken cancellationToken)
+    {
+        PrStatus status;
+        try
+        {
+            status = await FetchStatusAsync(state);
+        }
+        catch (Exception ex)
+        {
+            DebugLogger.Error("AutoExec", ex);
+            state.CurrentState = MonitorStateId.AwaitingUser;
+            return new MonitorAction
+            {
+                Action = "ask_user",
+                Question = $"Couldn't re-check PR #{state.PrNumber} before merging: {ex.Message}. What would you like to do?",
+                Choices = ["Resume monitoring", "I'll handle it myself"]
+            };
+        }
+
+        if (MonitorTransitions.StatusMatches(state, status))
+            return null;
+
+        DebugLogger.Log("AutoExec", $"PR #{state.PrNumber} changed since the merge was chosen; evaluating it again instead of merging");
+        var polling = MonitorTransitions.DiscardPendingPrompt(state);
+        return await ApplyStatusAndCheckTerminalAsync(state, status, cancellationToken) ?? polling;
+    }
+
+    private static void RemoveMergedSession(string monitorId)
+    {
+        if (!_sessions.TryRemove(monitorId, out var removedSession))
+            return;
+        NotifyMembershipChanged();
+        removedSession.Dispose();
+        lock (_multiMonitorLock) { _multiMonitorIds.Remove(monitorId); }
     }
 
     /// <summary>
@@ -1582,8 +1630,11 @@ public class MonitorFlowTools
                     continue;
                 if (session.State.HasPendingAction)
                 {
-                    var pending = MonitorTransitions.ProcessEvent(session.State, "ready", null, null);
+                    var pending = await RefreshPendingPromptAsync(session.State, cancellationToken)
+                        ?? MonitorTransitions.ProcessEvent(session.State, "ready", null, null);
                     pending.MonitorId = mid;
+                    if (pending.Action == "merged")
+                        RemoveMergedSession(mid);
                     return pending;
                 }
             }
@@ -1607,13 +1658,8 @@ public class MonitorFlowTools
                     if (action != null)
                     {
                         action.MonitorId = mid;
-                        // Remove merged/stopped sessions from the dictionary
-                        if (action.Action == "merged" && _sessions.TryRemove(mid, out var removedSession))
-                        {
-                            NotifyMembershipChanged();
-                            removedSession.Dispose();
-                            lock (_multiMonitorLock) { _multiMonitorIds.Remove(mid); }
-                        }
+                        if (action.Action == "merged")
+                            RemoveMergedSession(mid);
                         return action;
                     }
                 }
@@ -1868,6 +1914,9 @@ public class MonitorFlowTools
                 }
             case "merge_pr":
                 {
+                    if (await RecheckBeforeMergeAsync(state, cancellationToken) is { } changed)
+                        return changed;
+
                     var (success, output) = await GitHubCliExecutor.MergePrAsync(state.Owner, state.Repo, state.PrNumber, state.HeadSha);
                     DebugLogger.Log("AutoExec", $"merge_pr #{state.PrNumber}: success={success}");
 
@@ -1914,6 +1963,9 @@ public class MonitorFlowTools
                 }
             case "merge_pr_admin":
                 {
+                    if (await RecheckBeforeMergeAsync(state, cancellationToken) is { } changed)
+                        return changed;
+
                     var (success, output) = await GitHubCliExecutor.MergePrAdminAsync(state.Owner, state.Repo, state.PrNumber, state.HeadSha);
                     DebugLogger.Log("AutoExec", $"merge_pr_admin #{state.PrNumber}: success={success}");
 

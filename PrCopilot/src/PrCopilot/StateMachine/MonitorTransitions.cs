@@ -328,6 +328,75 @@ public static class MonitorTransitions
         };
     }
 
+    /// <summary>
+    /// Whether a prompt left waiting for the user still describes the PR as just read. A top-level prompt was built
+    /// from the last poll, so any change a poll would see makes it stale. A prompt inside a flow depends only on what
+    /// it is about, because the flow's own replies, resolves, and pushes change the rest of the PR.
+    /// </summary>
+    internal static bool IsPendingPromptCurrent(MonitorState state, PrStatus status)
+    {
+        if (status.Info.IsMerged)
+            return false;
+        if (state.ActiveWaitingComment is { } waiting)
+            return IsThreadUnchanged(waiting, status);
+        if (state.CiFailureFlow == CiFailureFlowState.InvestigationResults)
+        {
+            return string.Equals(state.HeadSha, status.Info.HeadSha, StringComparison.OrdinalIgnoreCase) &&
+                CheckNames(state.FailedChecks) == CheckNames(status.Checks.Failures);
+        }
+        if (state.CommentFlow is not (CommentFlowState.None or CommentFlowState.MultiCommentPrompt))
+            return PromptComments(state.PendingAction).All(comment => IsThreadUnchanged(comment, status));
+        return StatusMatches(state, status);
+    }
+
+    /// <summary>Whether a poll would see the PR exactly as the monitor state last recorded it.</summary>
+    internal static bool StatusMatches(MonitorState state, PrStatus status) =>
+        !status.Info.IsMerged &&
+        StatusFingerprint(state.HeadSha, state.BaseBranch, state.HasMergeConflict, state.Checks, state.FailedChecks,
+            state.Approvals, state.StaleApprovals, state.UnresolvedComments, state.WaitingForReplyComments) ==
+        StatusFingerprint(status.Info.HeadSha, status.Info.BaseBranch, status.HasMergeConflict, status.Checks.Counts,
+            status.Checks.Failures, status.Reviews.Approvals, status.Reviews.StaleApprovals, status.NeedsAction, status.WaitingForReply);
+
+    /// <summary>Drop a prompt the PR has moved past, with any flow it belonged to, before the PR is evaluated again.</summary>
+    internal static MonitorAction DiscardPendingPrompt(MonitorState state)
+    {
+        state.AutoModeSwitchPending = false;
+        state.CurrentCommentIndex = 0;
+        return state.RememberAction(TransitionToPolling(state));
+    }
+
+    private static string StatusFingerprint(string headSha, string baseBranch, bool hasMergeConflict, CheckRunCounts checks,
+        IEnumerable<FailedCheckInfo> failures, IEnumerable<ReviewInfo> approvals, IEnumerable<ReviewInfo> staleApprovals,
+        IEnumerable<CommentInfo> needsAction, IEnumerable<CommentInfo> waitingForReply) =>
+        string.Join("|",
+            headSha.ToLowerInvariant(),
+            baseBranch,
+            hasMergeConflict,
+            $"{checks.Passed}/{checks.Failed}/{checks.InProgress}/{checks.Pending}/{checks.Queued}/{checks.Cancelled}/{checks.Total}",
+            CheckNames(failures),
+            Sorted(approvals.Select(a => a.Author)),
+            Sorted(staleApprovals.Select(a => a.Author)),
+            Sorted(needsAction.Select(ThreadVersion)),
+            Sorted(waitingForReply.Select(ThreadVersion)));
+
+    private static string CheckNames(IEnumerable<FailedCheckInfo> checks) => Sorted(checks.Select(c => c.Name));
+
+    private static string ThreadVersion(CommentInfo comment) => $"{comment.Id}:{comment.ReplyCount}";
+
+    private static string Sorted(IEnumerable<string> values) => string.Join(",", values.Order(StringComparer.Ordinal));
+
+    private static bool IsThreadUnchanged(CommentInfo comment, PrStatus status) =>
+        status.NeedsAction.Concat(status.WaitingForReply).Any(thread => ThreadVersion(thread) == ThreadVersion(comment));
+
+    // Threads the flow already answered changed on GitHub because of the flow itself, so only the ones it still owes count.
+    private static IEnumerable<CommentInfo> PromptComments(MonitorAction? prompt) =>
+        (prompt?.Context switch
+        {
+            CommentInfo comment => [comment],
+            IEnumerable<CommentInfo> comments => comments,
+            _ => []
+        }).Where(comment => !comment.IsAddressed && !comment.IsWaitingForReply);
+
     private static MonitorAction ProcessTaskComplete(MonitorState state)
     {
         if (state.PendingStaleApprovalNotifications.Count > 0)

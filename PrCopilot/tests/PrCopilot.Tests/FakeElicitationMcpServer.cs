@@ -44,10 +44,11 @@ internal class FakeElicitationMcpServer : FakeSamplingMcpServer
         if (BeforeResponse != null)
             await BeforeResponse(parameters, ct);
         Assert.NotEmpty(_choices);
+        var field = parameters.RequestedSchema!.Properties.Keys.First();
         var result = JsonSerializer.SerializeToNode(new
         {
             action = "accept",
-            content = new { choice = _choices.Dequeue() }
+            content = new Dictionary<string, string> { [field] = _choices.Dequeue() }
         });
         return new JsonRpcResponse { Id = request.Id, Result = result };
     }

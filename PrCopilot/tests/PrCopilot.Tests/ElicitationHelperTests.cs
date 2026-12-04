@@ -27,7 +27,7 @@ public class ElicitationHelperTests
 
         var schema = request.RequestedSchema.Properties["choice"];
         var enumSchema = Assert.IsType<ModelContextProtocol.Protocol.ElicitRequestParams.TitledSingleSelectEnumSchema>(schema);
-        Assert.Equal(3, enumSchema.OneOf.Count);
+        Assert.Equal(4, enumSchema.OneOf.Count);
 
         Assert.Equal("merge", enumSchema.OneOf[0].Const);
         Assert.Equal("Merge the PR", enumSchema.OneOf[0].Title);
@@ -56,7 +56,7 @@ public class ElicitationHelperTests
     }
 
     [Fact]
-    public void BuildElicitRequest_NoOtherAppended()
+    public void BuildElicitRequest_AppendsOtherOption()
     {
         var action = new MonitorAction
         {
@@ -69,8 +69,30 @@ public class ElicitationHelperTests
         var schema = (ModelContextProtocol.Protocol.ElicitRequestParams.TitledSingleSelectEnumSchema)
             request.RequestedSchema!.Properties["choice"];
 
-        Assert.Single(schema.OneOf);
-        Assert.Equal("resume", schema.OneOf[0].Const);
+        Assert.Equal(["Resume monitoring", "Other (type your request)"], schema.OneOf.Select(option => option.Title));
+        Assert.Equal(["resume", "other"], schema.OneOf.Select(option => option.Const));
+    }
+
+    [Fact]
+    public async Task ElicitChoiceAsync_Other_AsksForTheRequestAsText()
+    {
+        var server = new FakeElicitationMcpServer("other", "Rebase onto main before merging");
+        var action = new MonitorAction
+        {
+            Action = "ask_user",
+            Question = "PR #42 is approved and CI is green!",
+            Choices = ["Merge the PR", "Resume monitoring"]
+        };
+
+        var result = await ElicitationHelper.ElicitChoiceAsync(server, action, CancellationToken.None);
+
+        Assert.Equal(2, server.Elicitations.Count);
+        var text = Assert.IsType<ModelContextProtocol.Protocol.ElicitRequestParams.StringSchema>(
+            Assert.Single(server.Elicitations[1].RequestedSchema!.Properties).Value);
+        Assert.Equal("Your request", text.Title);
+        Assert.True(result.IsFreeform);
+        Assert.Equal("Rebase onto main before merging", result.Value);
+        Assert.Equal(action.Question, result.OriginalQuestion);
     }
 
     [Fact]
@@ -91,7 +113,7 @@ public class ElicitationHelperTests
         var schema = (ModelContextProtocol.Protocol.ElicitRequestParams.TitledSingleSelectEnumSchema)
             request.RequestedSchema!.Properties["choice"];
 
-        Assert.Equal(3, schema.OneOf.Count);
+        Assert.Equal(4, schema.OneOf.Count);
         Assert.Equal("1. alice: Fix the null check (src/Auth.cs:42)", schema.OneOf[0].Const);
         Assert.Equal("handle_myself", schema.OneOf[2].Const);
     }
@@ -111,7 +133,7 @@ public class ElicitationHelperTests
     }
 
     [Fact]
-    public void BuildElicitRequest_EmptyChoices_EmptyEnum()
+    public void BuildElicitRequest_EmptyChoices_OffersOnlyOther()
     {
         var action = new MonitorAction
         {
@@ -123,7 +145,7 @@ public class ElicitationHelperTests
         var request = ElicitationHelper.BuildElicitRequest(action);
         var schema = (ModelContextProtocol.Protocol.ElicitRequestParams.TitledSingleSelectEnumSchema)
             request.RequestedSchema!.Properties["choice"];
-        Assert.Empty(schema.OneOf);
+        Assert.Equal("other", Assert.Single(schema.OneOf).Const);
     }
 
     [Fact]
@@ -142,7 +164,7 @@ public class ElicitationHelperTests
             var schema = (ModelContextProtocol.Protocol.ElicitRequestParams.TitledSingleSelectEnumSchema)
                 request.RequestedSchema!.Properties["choice"];
 
-            Assert.Single(schema.OneOf);
+            Assert.Equal(2, schema.OneOf.Count);
             Assert.Equal(internalValue, schema.OneOf[0].Const);
             Assert.Equal(displayText, schema.OneOf[0].Title);
         }
@@ -162,7 +184,7 @@ public class ElicitationHelperTests
         var schema = (ModelContextProtocol.Protocol.ElicitRequestParams.TitledSingleSelectEnumSchema)
             request.RequestedSchema!.Properties["choice"];
 
-        Assert.Equal(3, schema.OneOf.Count);
+        Assert.Equal(4, schema.OneOf.Count);
         Assert.Equal("apply_fix", schema.OneOf[0].Const);
         Assert.Equal("rerun", schema.OneOf[1].Const);
         Assert.Equal("handle_myself", schema.OneOf[2].Const);

@@ -185,6 +185,20 @@ public class MonitorState
         return action;
     }
 
+    /// <summary>Records what a poll read about the PR.</summary>
+    internal void ApplyStatus(PrStatus status)
+    {
+        HeadSha = status.Info.HeadSha;
+        BaseBranch = status.Info.BaseBranch;
+        HasMergeConflict = status.HasMergeConflict;
+        Checks = status.Checks.Counts;
+        FailedChecks = status.Checks.Failures;
+        Approvals = status.Reviews.Approvals;
+        StaleApprovals = status.Reviews.StaleApprovals;
+        UnresolvedComments = status.NeedsAction;
+        WaitingForReplyComments = status.WaitingForReply;
+    }
+
     /// <summary>
     /// Comment that received a reviewer reply (detected during polling).
     /// Set when ReviewerReplied terminal state is detected.

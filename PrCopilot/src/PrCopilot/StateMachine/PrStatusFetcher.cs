@@ -72,6 +72,28 @@ public static class PrStatusFetcher
     }
 
     /// <summary>
+    /// Reads everything a poll needs about a PR without changing the monitor state. A merged PR returns only its info.
+    /// </summary>
+    public static async Task<PrStatus> FetchStatusAsync(string owner, string repo, int prNumber, string prAuthor, string currentUser)
+    {
+        var info = await FetchPrInfoAsync(owner, repo, prNumber);
+        if (info.IsMerged)
+            return new PrStatus { Info = info };
+
+        var checks = await FetchCheckRunsAsync(owner, repo, info.HeadSha);
+        var reviews = await FetchReviewsAsync(owner, repo, prNumber, info.HeadSha);
+        var comments = await FetchAndCleanUnresolvedCommentsAsync(owner, repo, prNumber, prAuthor, currentUser, reviews.Approvals);
+        return new PrStatus
+        {
+            Info = info,
+            Checks = checks,
+            Reviews = reviews,
+            NeedsAction = comments.Where(c => !c.IsWaitingForReply).ToList(),
+            WaitingForReply = comments.Where(c => c.IsWaitingForReply).ToList()
+        };
+    }
+
+    /// <summary>
     /// Fetches check runs with filtering, dedup, and legacy status merge.
     /// Matches the exact GitHub PR UI counts.
     /// </summary>
