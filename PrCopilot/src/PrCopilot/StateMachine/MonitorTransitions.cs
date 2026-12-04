@@ -341,8 +341,10 @@ public static class MonitorTransitions
             return IsThreadUnchanged(waiting, status);
         if (state.CiFailureFlow == CiFailureFlowState.InvestigationResults)
         {
+            // Legacy commit status failures only show up in the count.
             return string.Equals(state.HeadSha, status.Info.HeadSha, StringComparison.OrdinalIgnoreCase) &&
-                CheckNames(state.FailedChecks) == CheckNames(status.Checks.Failures);
+                state.Checks.Failed == status.Checks.Counts.Failed &&
+                FailureRuns(state.FailedChecks) == FailureRuns(status.Checks.Failures);
         }
         if (state.CommentFlow is not (CommentFlowState.None or CommentFlowState.MultiCommentPrompt))
             return PromptComments(state.PendingAction).All(comment => IsThreadUnchanged(comment, status));
@@ -373,13 +375,13 @@ public static class MonitorTransitions
             baseBranch,
             hasMergeConflict,
             $"{checks.Passed}/{checks.Failed}/{checks.InProgress}/{checks.Pending}/{checks.Queued}/{checks.Cancelled}/{checks.Total}",
-            CheckNames(failures),
+            FailureRuns(failures),
             Sorted(approvals.Select(a => a.Author)),
             Sorted(staleApprovals.Select(a => a.Author)),
             Sorted(needsAction.Select(ThreadVersion)),
             Sorted(waitingForReply.Select(ThreadVersion)));
 
-    private static string CheckNames(IEnumerable<FailedCheckInfo> checks) => Sorted(checks.Select(c => c.Name));
+    private static string FailureRuns(IEnumerable<FailedCheckInfo> checks) => Sorted(checks.Select(c => $"{c.Name}@{c.CompletedAt:O}"));
 
     // Replies change the count and edits change the body; line numbers are left out because the flow's own pushes move them.
     private static string ThreadVersion(CommentInfo comment) => $"{comment.Id}:{comment.ReplyCount}:{comment.Body}";

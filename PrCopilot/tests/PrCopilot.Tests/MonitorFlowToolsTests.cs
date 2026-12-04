@@ -498,6 +498,25 @@ public class MonitorFlowToolsTests : IDisposable
     }
 
     [Theory]
+    [InlineData("""[{"name":"build","status":"completed","conclusion":"failure","completed_at":"2026-12-04T17:00:00Z"}]""", "[]",
+        """[{"name":"build","status":"completed","conclusion":"failure","completed_at":"2026-12-04T19:00:00Z"}]""", "[]")]
+    [InlineData("[]", """[{"state":"failure"}]""", "[]", """[{"state":"success"}]""")]
+    public async Task IsPendingPromptCurrent_CiFailureChangedUnderTheSameName_IsStale(
+        string checkRunsBefore, string statusesBefore, string checkRunsAfter, string statusesAfter)
+    {
+        ServePrStatus("owner", checkRuns: checkRunsBefore, statuses: statusesBefore);
+        var state = new MonitorState { Owner = "owner", Repo = "repo", PrNumber = 42, PrAuthor = "fixture-author", CurrentUser = "fixture-author" };
+        state.ApplyStatus(await PrStatusFetcher.FetchStatusAsync("owner", "repo", 42, state.PrAuthor, state.CurrentUser));
+        state.CurrentState = MonitorStateId.AwaitingUser;
+        state.CiFailureFlow = CiFailureFlowState.InvestigationResults;
+        ServePrStatus("owner", checkRuns: checkRunsAfter, statuses: statusesAfter);
+
+        var status = await PrStatusFetcher.FetchStatusAsync("owner", "repo", 42, state.PrAuthor, state.CurrentUser);
+
+        Assert.False(MonitorTransitions.IsPendingPromptCurrent(state, status));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task PrMonitorNextStep_MergeConflictTargetMerge_DelegatesWithoutGitHubWrites(bool monitorAll)

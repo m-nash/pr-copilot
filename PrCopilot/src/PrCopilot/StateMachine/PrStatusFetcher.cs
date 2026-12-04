@@ -150,7 +150,10 @@ public static class PrStatusFetcher
                     Conclusion = conclusion,
                     Reason = outputTitle,
                     Url = cr.TryGetProperty("details_url", out var u) ? u.GetString() ?? "" : "",
-                    ExternalId = externalId
+                    ExternalId = externalId,
+                    CompletedAt = cr.TryGetProperty("completed_at", out var completed) && completed.ValueKind == JsonValueKind.String
+                        ? DateTime.Parse(completed.GetString()!, null, System.Globalization.DateTimeStyles.RoundtripKind)
+                        : null
                 });
             }
         }
