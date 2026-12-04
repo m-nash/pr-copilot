@@ -285,7 +285,8 @@ public class MonitorFlowToolsTests : IDisposable
         var owner = $"fixture-{Guid.NewGuid():N}";
         var monitorId = $"pr-{owner}-repo-42";
         // The flow already resolved "first" and an approval arrived since; neither makes the prompt about "second" stale.
-        ServePrStatus(owner, reviews: """[{"user":{"login":"approver"},"state":"APPROVED","commit_id":"fixture-sha"}]""", threads: [ReviewThread("second")]);
+        ServePrStatus(owner, reviews: """[{"user":{"login":"approver"},"state":"APPROVED","commit_id":"fixture-sha"}]""",
+            threads: [ReviewThread("second")]);
         var state = CreateCommentState(owner);
         state.CurrentState = MonitorStateId.ExecutingTask;
         var prompt = MonitorTransitions.ProcessEvent(state, "task_complete", null, null);
@@ -332,7 +333,7 @@ public class MonitorFlowToolsTests : IDisposable
     {
         var owner = $"fixture-{Guid.NewGuid():N}";
         var monitorId = $"pr-{owner}-repo-42";
-        var state = ArrangeApprovedPromptWithLateThread(owner);
+        var state = ArrangeApprovedPrompt(owner, threads: [ReviewThread("late-thread", "late-reviewer")]);
         using var session = new MonitorSession { State = state };
         var sessions = GetSessions();
         Assert.True(sessions.TryAdd(monitorId, session));
@@ -398,7 +399,7 @@ public class MonitorFlowToolsTests : IDisposable
         _gh.ReleaseMergeRequests();
         var owner = $"fixture-{Guid.NewGuid():N}";
         var monitorId = $"pr-{owner}-repo-42";
-        var state = ArrangeApprovedPromptWithLateThread(owner);
+        var state = ArrangeApprovedPrompt(owner, threads: [ReviewThread("late-thread", "late-reviewer")]);
         using var session = new MonitorSession { State = state };
         var sessions = GetSessions();
         Assert.True(sessions.TryAdd(monitorId, session));
@@ -412,6 +413,48 @@ public class MonitorFlowToolsTests : IDisposable
             Assert.DoesNotContain(_gh.ReadRequests(), request => request is ["pr", "merge", ..]);
             Assert.Equal("explain_comment", response.RootElement.GetProperty("task").GetString());
             Assert.Equal("late-thread", response.RootElement.GetProperty("context").GetProperty("id").GetString());
+        }
+        finally
+        {
+            cancellation.Cancel();
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Fact]
+    public async Task PrMonitorNextStep_Ready_RefreshResolvesNoThreads()
+    {
+        const string bot = "copilot-pull-request-reviewer[bot]";
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        ServePrStatus(owner, threads: [ReviewThread("bot-thread", bot, replies: 1, lastReplyAuthor: "fixture-author")]);
+        var state = new MonitorState
+        {
+            Owner = owner,
+            Repo = "repo",
+            PrNumber = 42,
+            SessionFolder = _gh.DirectoryPath,
+            HeadBranch = "fixture",
+            BaseBranch = "main",
+            HeadSha = "fixture-sha",
+            PrAuthor = "fixture-author",
+            CurrentUser = "fixture-author",
+            // Polls resolve bot threads the author answered; this one is still open, as when a poll's resolve fails.
+            WaitingForReplyComments = [new CommentInfo { Id = "bot-thread", Author = bot, Body = "Please fix", IsWaitingForReply = true, ReplyCount = 1 }]
+        };
+        var prompt = MonitorTransitions.BuildTerminalAction(state, TerminalStateType.CiCancelled);
+        using var session = new MonitorSession { State = state };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        var server = new FakeElicitationMcpServer("handle_myself");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            await new MonitorFlowTools().PrMonitorNextStep(monitorId, "ready", server: server, cancellationToken: cancellation.Token);
+
+            Assert.Equal(prompt.Question, Assert.Single(server.Elicitations).Message);
+            AssertNoGitHubWrites();
         }
         finally
         {
@@ -1750,33 +1793,38 @@ public class MonitorFlowToolsTests : IDisposable
     private void AssertNoGitHubWrites() => Assert.DoesNotContain(_gh.ReadRequests(), IsGitHubWrite);
 
     /// <summary>Serves everything a poll reads for PR 42 at fixture-sha. Threads are GraphQL reviewThread nodes.</summary>
-    private void ServePrStatus(string owner, string prInfo = FixturePrInfo, string checkRuns = "[]", string reviews = "[]", params string[] threads)
+    private void ServePrStatus(string owner, string prInfo = FixturePrInfo, string checkRuns = "[]", string reviews = "[]",
+        string statuses = "[]", bool releasePrInfo = true, params string[] threads)
     {
         _gh.PauseStartupRequests();
         _gh.CompleteStartupSuccessfully();
         _gh.RespondToPrInfo(prInfo);
-        _gh.ReleaseStartupRequests();
+        if (releasePrInfo)
+            _gh.ReleaseStartupRequests();
         _gh.RespondToPages($"repos/{owner}/repo/commits/fixture-sha/check-runs", """{"check_runs":""" + checkRuns + "}");
-        _gh.RespondToPages($"repos/{owner}/repo/commits/fixture-sha/status", """{"statuses":[]}""");
+        _gh.RespondToPages($"repos/{owner}/repo/commits/fixture-sha/status", """{"statuses":""" + statuses + "}");
         _gh.RespondToPages($"repos/{owner}/repo/pulls/42/reviews", reviews);
         _gh.RespondToPages("graphql",
             """{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"c"},"nodes":[""" +
             string.Join(",", threads) + "]}}}}}");
     }
 
-    private static string ReviewThread(string id, string author = "reviewer", int replies = 0, string? lastReplyAuthor = null) => $$$"""
+    private static string ReviewThread(string id, string author = "reviewer", int replies = 0, string? lastReplyAuthor = null, string body = "Please fix") => $$$"""
         {"id":"{{{id}}}","isResolved":false,"isOutdated":false,
-         "comments":{"totalCount":{{{replies + 1}}},"nodes":[{"databaseId":7,"author":{"login":"{{{author}}}"},"authorAssociation":"MEMBER","body":"Please fix","url":"https://github.com/owner/repo/pull/42","path":"src/File.cs","line":1}]},
+         "comments":{"totalCount":{{{replies + 1}}},"nodes":[{"databaseId":7,"author":{"login":"{{{author}}}"},"authorAssociation":"MEMBER","body":"{{{body}}}","url":"https://github.com/owner/repo/pull/42","path":"src/File.cs","line":1}]},
          "lastReply":{"nodes":[{"author":{"login":"{{{lastReplyAuthor ?? author}}}"},"authorAssociation":"MEMBER","createdAt":"2026-12-04T18:32:00Z"}]}}
         """;
 
-    /// <summary>The approved-and-green prompt is waiting while a reviewer has since opened a thread, as on Azure/azure-sdk-for-net#65352.</summary>
-    private MonitorState ArrangeApprovedPromptWithLateThread(string owner)
+    private const string ApproverReview = """{"user":{"login":"approver"},"state":"APPROVED","commit_id":"fixture-sha"}""";
+
+    /// <summary>The approved-and-green prompt is waiting; GitHub now serves the given reviews and threads.</summary>
+    private MonitorState ArrangeApprovedPrompt(string owner, string reviews = "[" + ApproverReview + "]", bool releasePrInfo = true, params string[] threads)
     {
         ServePrStatus(owner,
             checkRuns: """[{"name":"build","status":"completed","conclusion":"success"}]""",
-            reviews: """[{"user":{"login":"approver"},"state":"APPROVED","commit_id":"fixture-sha"}]""",
-            threads: [ReviewThread("late-thread", "late-reviewer")]);
+            reviews: reviews,
+            releasePrInfo: releasePrInfo,
+            threads: threads);
         var state = new MonitorState
         {
             Owner = owner,

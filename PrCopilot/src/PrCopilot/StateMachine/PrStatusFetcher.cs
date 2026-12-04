@@ -73,8 +73,10 @@ public static class PrStatusFetcher
 
     /// <summary>
     /// Reads everything a poll needs about a PR without changing the monitor state. A merged PR returns only its info.
+    /// Polls also resolve threads that need no further reply; re-checks before re-showing a prompt or merging pass
+    /// <paramref name="cleanUpThreads"/> false, because they must not write to GitHub before the user answers.
     /// </summary>
-    public static async Task<PrStatus> FetchStatusAsync(string owner, string repo, int prNumber, string prAuthor, string currentUser)
+    public static async Task<PrStatus> FetchStatusAsync(string owner, string repo, int prNumber, string prAuthor, string currentUser, bool cleanUpThreads = true)
     {
         var info = await FetchPrInfoAsync(owner, repo, prNumber);
         if (info.IsMerged)
@@ -82,7 +84,9 @@ public static class PrStatusFetcher
 
         var checks = await FetchCheckRunsAsync(owner, repo, info.HeadSha);
         var reviews = await FetchReviewsAsync(owner, repo, prNumber, info.HeadSha);
-        var comments = await FetchAndCleanUnresolvedCommentsAsync(owner, repo, prNumber, prAuthor, currentUser, reviews.Approvals);
+        var comments = cleanUpThreads
+            ? await FetchAndCleanUnresolvedCommentsAsync(owner, repo, prNumber, prAuthor, currentUser, reviews.Approvals)
+            : await FetchUnresolvedCommentsAsync(owner, repo, prNumber, prAuthor, currentUser);
         return new PrStatus
         {
             Info = info,

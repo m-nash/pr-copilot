@@ -1488,8 +1488,8 @@ public class MonitorFlowTools
     private static async Task<MonitorAction?> RefreshAndCheckTerminalAsync(MonitorState state, CancellationToken cancellationToken) =>
         await ApplyStatusAndCheckTerminalAsync(state, await FetchStatusAsync(state), cancellationToken);
 
-    private static Task<PrStatus> FetchStatusAsync(MonitorState state) =>
-        PrStatusFetcher.FetchStatusAsync(state.Owner, state.Repo, state.PrNumber, state.PrAuthor, state.CurrentUser);
+    private static Task<PrStatus> FetchStatusAsync(MonitorState state, bool cleanUpThreads = true) =>
+        PrStatusFetcher.FetchStatusAsync(state.Owner, state.Repo, state.PrNumber, state.PrAuthor, state.CurrentUser, cleanUpThreads);
 
     /// <summary>
     /// Records freshly read PR data the way a poll does and checks for terminal states.
@@ -1544,7 +1544,7 @@ public class MonitorFlowTools
         PrStatus status;
         try
         {
-            status = await FetchStatusAsync(state);
+            status = await FetchStatusAsync(state, cleanUpThreads: false);
         }
         catch (Exception ex)
         {
@@ -1572,7 +1572,7 @@ public class MonitorFlowTools
         PrStatus status;
         try
         {
-            status = await FetchStatusAsync(state);
+            status = await FetchStatusAsync(state, cleanUpThreads: false);
         }
         catch (Exception ex)
         {
