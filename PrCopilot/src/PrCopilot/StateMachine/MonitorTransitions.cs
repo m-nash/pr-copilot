@@ -347,7 +347,7 @@ public static class MonitorTransitions
                 FailureRuns(state.FailedChecks) == FailureRuns(status.Checks.Failures);
         }
         if (state.CommentFlow is not (CommentFlowState.None or CommentFlowState.MultiCommentPrompt))
-            return PromptComments(state.PendingAction).All(comment => IsThreadUnchanged(comment, status));
+            return PromptComments(state).All(comment => IsThreadUnchanged(comment, status));
         return StatusMatches(state, status);
     }
 
@@ -394,13 +394,17 @@ public static class MonitorTransitions
         status.NeedsAction.Concat(status.WaitingForReply).Any(thread => ThreadVersion(thread) == ThreadVersion(comment));
 
     // Threads the flow already answered changed on GitHub because of the flow itself, so only the ones it still owes count.
-    private static IEnumerable<CommentInfo> PromptComments(MonitorAction? prompt) =>
-        (prompt?.Context switch
-        {
-            CommentInfo comment => [comment],
-            IEnumerable<CommentInfo> comments => comments,
-            _ => []
-        }).Where(comment => !comment.IsAddressed && !comment.IsWaitingForReply);
+    // Handing the flow to auto mode batches every comment it still owes, not just the one the prompt shows; posting
+    // retained auto results re-checks each thread itself.
+    private static IEnumerable<CommentInfo> PromptComments(MonitorState state) =>
+        (state.AutoModeSwitchPending && state.AutoMode && state.CommentFlow != CommentFlowState.AutoResultsConfirmation
+            ? state.UnresolvedComments
+            : state.PendingAction?.Context switch
+            {
+                CommentInfo comment => [comment],
+                IEnumerable<CommentInfo> comments => comments,
+                _ => []
+            }).Where(comment => !comment.IsAddressed && !comment.IsWaitingForReply);
 
     private static MonitorAction ProcessTaskComplete(MonitorState state)
     {

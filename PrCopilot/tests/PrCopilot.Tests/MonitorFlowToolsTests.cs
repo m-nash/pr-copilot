@@ -1373,6 +1373,56 @@ public class MonitorFlowToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task PrMonitorStart_AutoMode_HandoffSkipsFlowCommentResolvedMeanwhile()
+    {
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        ServePrStatus(owner, threads: [ReviewThread("first", body: "First comment")]);
+        var state = new MonitorState
+        {
+            Owner = owner,
+            Repo = "repo",
+            PrNumber = 42,
+            SessionFolder = _gh.DirectoryPath,
+            HeadBranch = "fixture",
+            BaseBranch = "main",
+            HeadSha = "fixture-sha",
+            PrAuthor = "fixture-author",
+            CurrentUser = "fixture-author",
+            CurrentState = MonitorStateId.ExecutingTask,
+            CommentFlow = CommentFlowState.ExplainAllIterating,
+            LastRecommendation = "Rename it",
+            UnresolvedComments =
+            [
+                new CommentInfo { Id = "first", Author = "reviewer", AuthorAssociation = "MEMBER", Body = "First comment", RestCommentId = 1 },
+                new CommentInfo { Id = "second", Author = "reviewer", AuthorAssociation = "MEMBER", Body = "Second comment", RestCommentId = 2 }
+            ]
+        };
+        MonitorTransitions.ProcessEvent(state, "task_complete", null, null);
+        var sessions = GetSessions();
+        using var session = new MonitorSession { State = state };
+        Assert.True(sessions.TryAdd(monitorId, session));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            var tools = new MonitorFlowTools();
+            await tools.PrMonitorStart(owner, "repo", 42, _gh.DirectoryPath, mode: "auto");
+            using var response = JsonDocument.Parse(await tools.PrMonitorNextStep(
+                monitorId, "ready", server: new FakeElicitationMcpServer(), cancellationToken: cancellation.Token));
+
+            Assert.Equal("auto_address_comments", response.RootElement.GetProperty("task").GetString());
+            Assert.Equal(["first"], response.RootElement.GetProperty("context").GetProperty("comments").EnumerateArray()
+                .Select(comment => comment.GetProperty("comment_id").GetString()));
+        }
+        finally
+        {
+            cancellation.Cancel();
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
+    [Fact]
     public async Task PrMonitorStart_UnknownMode_ReturnsErrorWithoutStarting()
     {
         var owner = $"fixture-{Guid.NewGuid():N}";
