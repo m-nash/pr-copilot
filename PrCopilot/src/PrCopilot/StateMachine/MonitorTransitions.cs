@@ -355,9 +355,10 @@ public static class MonitorTransitions
     internal static bool StatusMatches(MonitorState state, PrStatus status) =>
         !status.Info.IsMerged &&
         StatusFingerprint(state.HeadSha, state.BaseBranch, state.HasMergeConflict, state.Checks, state.FailedChecks,
-            state.Approvals, state.StaleApprovals, state.UnresolvedComments, state.WaitingForReplyComments) ==
+            state.Approvals, state.StaleApprovals, state.ChangesRequested, state.UnresolvedComments, state.WaitingForReplyComments) ==
         StatusFingerprint(status.Info.HeadSha, status.Info.BaseBranch, status.HasMergeConflict, status.Checks.Counts,
-            status.Checks.Failures, status.Reviews.Approvals, status.Reviews.StaleApprovals, status.NeedsAction, status.WaitingForReply);
+            status.Checks.Failures, status.Reviews.Approvals, status.Reviews.StaleApprovals, status.Reviews.ChangesRequested,
+            status.NeedsAction, status.WaitingForReply);
 
     /// <summary>Drop a prompt the PR has moved past, with any flow it belonged to, before the PR is evaluated again.</summary>
     internal static MonitorAction DiscardPendingPrompt(MonitorState state)
@@ -369,7 +370,7 @@ public static class MonitorTransitions
 
     private static string StatusFingerprint(string headSha, string baseBranch, bool hasMergeConflict, CheckRunCounts checks,
         IEnumerable<FailedCheckInfo> failures, IEnumerable<ReviewInfo> approvals, IEnumerable<ReviewInfo> staleApprovals,
-        IEnumerable<CommentInfo> needsAction, IEnumerable<CommentInfo> waitingForReply) =>
+        IEnumerable<ReviewInfo> changesRequested, IEnumerable<CommentInfo> needsAction, IEnumerable<CommentInfo> waitingForReply) =>
         string.Join("|",
             headSha.ToLowerInvariant(),
             baseBranch,
@@ -378,6 +379,7 @@ public static class MonitorTransitions
             FailureRuns(failures),
             Sorted(approvals.Select(a => a.Author)),
             Sorted(staleApprovals.Select(a => a.Author)),
+            Sorted(changesRequested.Select(r => r.Author)),
             Sorted(needsAction.Select(ThreadVersion)),
             Sorted(waitingForReply.Select(ThreadVersion)));
 
@@ -1927,6 +1929,9 @@ public static class MonitorTransitions
             var waitingAuthors = string.Join(", ", state.WaitingForReplyComments.Select(c => c.Author).Distinct());
             question += $" ⚠️ {state.WaitingForReplyComments.Count} unresolved conversation(s) from {waitingAuthors} may block merging (repo policy).";
         }
+
+        if (state.ChangesRequested.Count > 0)
+            question += $" ⚠️ Changes requested by {string.Join(", ", state.ChangesRequested.Select(r => r.Author))}.";
 
         return new MonitorAction
         {

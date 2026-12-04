@@ -227,9 +227,12 @@ public static class PrStatusFetcher
 
         var approvals = new List<ReviewInfo>();
         var staleApprovals = new List<ReviewInfo>();
+        var changesRequested = new List<ReviewInfo>();
 
         foreach (var (user, (state, commitId, submittedAt)) in verdictByUser)
         {
+            if (state == "CHANGES_REQUESTED")
+                changesRequested.Add(new ReviewInfo { Author = user, State = state, SubmittedAt = submittedAt });
             if (state != "APPROVED")
                 continue;
 
@@ -246,7 +249,7 @@ public static class PrStatusFetcher
             }
         }
 
-        return new ReviewResult { Approvals = approvals, StaleApprovals = staleApprovals, AllReviewAuthors = allAuthors };
+        return new ReviewResult { Approvals = approvals, StaleApprovals = staleApprovals, ChangesRequested = changesRequested, AllReviewAuthors = allAuthors };
     }
 
     /// <summary>

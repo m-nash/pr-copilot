@@ -560,6 +560,7 @@ public class MonitorFlowTools
             FailedChecks = checkResult.Failures,
             Approvals = reviewResult.Approvals,
             StaleApprovals = reviewResult.StaleApprovals,
+            ChangesRequested = reviewResult.ChangesRequested,
             HasMergeConflict = !prInfo.Mergeable && prInfo.MergeableState == "dirty",
             UnresolvedComments = allComments.Where(c => !c.IsWaitingForReply).ToList(),
             WaitingForReplyComments = allComments.Where(c => c.IsWaitingForReply).ToList(),

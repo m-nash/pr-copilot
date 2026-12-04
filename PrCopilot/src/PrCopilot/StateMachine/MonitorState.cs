@@ -90,6 +90,7 @@ public class MonitorState
     // Reviews
     public List<ReviewInfo> Approvals { get; set; } = [];
     public List<ReviewInfo> StaleApprovals { get; set; } = [];
+    public List<ReviewInfo> ChangesRequested { get; set; } = [];
     public HashSet<string> StaleApprovalNotifications { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<string> PendingStaleApprovalNotifications { get; set; } = [];
     public bool HasMergeConflict { get; set; }
@@ -195,6 +196,7 @@ public class MonitorState
         FailedChecks = status.Checks.Failures;
         Approvals = status.Reviews.Approvals;
         StaleApprovals = status.Reviews.StaleApprovals;
+        ChangesRequested = status.Reviews.ChangesRequested;
         UnresolvedComments = status.NeedsAction;
         WaitingForReplyComments = status.WaitingForReply;
     }

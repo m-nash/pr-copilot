@@ -421,6 +421,37 @@ public class MonitorFlowToolsTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("merge")]
+    [InlineData("merge_admin")]
+    public async Task PrMonitorNextStep_MergeChoice_NewChangeRequest_PromptsInsteadOfMerging(string choice)
+    {
+        _gh.PauseMergeRequests();
+        _gh.ReleaseMergeRequests();
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        var monitorId = $"pr-{owner}-repo-42";
+        var state = ArrangeApprovedPrompt(owner,
+            reviews: "[" + ApproverReview + """,{"user":{"login":"blocker"},"state":"CHANGES_REQUESTED","commit_id":"fixture-sha"}]""");
+        using var session = new MonitorSession { State = state };
+        var sessions = GetSessions();
+        Assert.True(sessions.TryAdd(monitorId, session));
+        var server = new FakeElicitationMcpServer("handle_myself");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            await new MonitorFlowTools().PrMonitorNextStep(monitorId, "user_chose", choice: choice, server: server, cancellationToken: cancellation.Token);
+
+            Assert.DoesNotContain(_gh.ReadRequests(), request => request is ["pr", "merge", ..]);
+            Assert.Contains("Changes requested by blocker", Assert.Single(server.Elicitations).Message);
+        }
+        finally
+        {
+            cancellation.Cancel();
+            sessions.TryRemove(monitorId, out _);
+        }
+    }
+
     [Fact]
     public async Task PrMonitorNextStep_MergeChoice_CancelledDuringRecheck_DoesNotMerge()
     {
