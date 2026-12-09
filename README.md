@@ -14,6 +14,7 @@ An MCP server that monitors GitHub pull requests through GitHub Copilot CLI. It 
 - **Auto-merge** — squash merge when approved + CI green (with admin override option)
 - **Stale approval reminders** — optionally message prior approvers when CI is green after new commits, using any messaging capability available to the agent
 - **After-hours awareness** — pauses polling during off-hours, resumes automatically
+- **GitHub engagement inbox** — durable notification triage for other people's PRs and issue mentions, with a priority queue and explicitly approved per-item Copilot tabs
 
 ## Requirements
 
@@ -61,7 +62,7 @@ chmod +x PrCopilot
 ```
 
 `--setup` will:
-1. Extract `SKILL.md` to `~/.copilot/skills/pr-monitor/`
+1. Install the `pr-monitor` and `gh-inbox` skills under `~/.copilot/skills/`
 2. Register the MCP server in `~/.copilot/mcp-config.json`
 
 ### From source
@@ -148,6 +149,32 @@ Concurrent starts for the same PR share one initialization with independently ca
 | `--update` | Self-update to the latest GitHub release |
 | `--version` | Print version and exit |
 | `--viewer --pr N --log PATH --trigger PATH` | Launch TUI viewer (internal use) |
+| `--inbox-viewer --profile PATH` | Open an existing inbox dashboard without starting monitoring |
+| `--inbox-wait --profile PATH` | Wait until the inbox manager has new work, then exit; the `gh-inbox` skill runs it as a background shell |
+| `--inbox-check --session-folder PATH` | Verify inbox SQLite persistence and embedded skills in session-local fixtures, without GitHub access |
+
+## GitHub engagement inbox
+
+The `gh-inbox` skill manages requests for **your engagement**, rather than PRs you authored:
+
+```text
+start monitoring my GitHub inbox
+show the full inbox queue
+show parked review requests
+pop inbox
+engage the item for owner/repo#123
+stop inbox monitoring
+```
+
+The manager imports available notifications, including read ones. Merged or closed items without a recent personal mention go straight to history, and the rest are triaged in compact batches of up to eight. Personal mentions and new re-review requests after your earlier review rank highly. Current CODEOWNERS provenance, context, urgency, and outstanding age inform other priorities. Uncertainty remains visible instead of silently discarding requests.
+
+**Triage never launches work automatically.** Select any item in the live dashboard or manager conversation and approve engagement. A durable handoff opens a separate interactive Copilot session in Windows Terminal; the manager stays focused on its queue. Workers use the local review skill for PR feedback or issue guidelines and report their outcomes back to the queue. Launch approval is not approval to post to GitHub.
+
+The one exception is opt-in **auto review**: pull requests that match a rule you configure (an exact bot author, an anchored title pattern, and a repository) get an unattended GA-readiness review in a hidden worker, and the manager posts its non-duplicate findings as one `COMMENT` review. A review with no findings goes to your ready queue for approval instead, once no review thread on the pull request is unresolved. See [auto review](docs/inbox.md#auto-review).
+
+SQLite state survives manager restarts. Monitoring runs only while the owning manager is open; a resumed manager reconciles worker results and catches up. Queue actions do not mark GitHub notifications read or unsubscribe from threads. Your own PRs remain the responsibility of `pr-monitor`.
+
+The inbox dashboard and engagement launcher currently require Windows Terminal. Existing PR-monitor platform support is unchanged. See [inbox usage and recovery](docs/inbox.md) and [configuration](docs/configuration.md).
 
 ### Configuration
 

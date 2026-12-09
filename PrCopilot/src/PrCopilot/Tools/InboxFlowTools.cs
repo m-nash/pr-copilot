@@ -1,0 +1,262 @@
+// Licensed under the MIT License.
+
+using System.ComponentModel;
+using System.Text.Json;
+using ModelContextProtocol.Server;
+using PrCopilot.Inbox;
+using PrCopilot.Services;
+using PrCopilot.StateMachine;
+
+namespace PrCopilot.Tools;
+
+[McpServerToolType]
+public class InboxFlowTools
+{
+    [McpServerTool(Name = "gh_inbox_start"), Description("Start or resume the durable GitHub inbox manager. Read-only against GitHub; excludes your own PRs. Existing managers are reused, not duplicated.")]
+    public async Task<string> Start(
+        [Description("Current Copilot session-state UUID directory")] string sessionFolder,
+        string host = "github.com",
+        bool showViewer = true,
+        CancellationToken cancellationToken = default) =>
+        InboxJson.SerializeForModel(await InboxRuntime.StartAsync(host, sessionFolder, showViewer, cancellationToken));
+
+    [McpServerTool(Name = "gh_inbox_next_step"), Description("Advance the owning manager session's inbox loop. Optional decisionsJson records a JSON array of {itemId, expectedVersion, decision} first, so one call submits a batch and fetches the next. Returns immediately with compact triage packets, newly ready items, engagement changes, or stop. With nothing to act on it returns action wait and a waitCommand to run as a background shell, which exits when there is new work. longPoll=true instead blocks until work or idle, for clients without background shells. Cancelling does not stop ingestion.")]
+    public async Task<string> NextStep(McpServer server, string profileDirectory, string? afterRevision = null,
+        string? decisionsJson = null, bool longPoll = false, CancellationToken cancellationToken = default)
+    {
+        var coordinator = InboxRuntime.OwnedCoordinator(profileDirectory);
+        var recorded = string.IsNullOrWhiteSpace(decisionsJson) ? null : coordinator.TriageBatch(decisionsJson);
+        var work = coordinator.WaitForWorkAsync(afterRevision, cancellationToken,
+            waitForChange: longPoll && (recorded?.All(result => result.Success) ?? true), idleAfter: IdleAfter);
+        try
+        {
+            while (!work.IsCompleted)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (await Task.WhenAny(work, Task.Delay(TimeSpan.FromSeconds(20), cancellationToken)) != work)
+                    await HeartbeatManager.SendAsync(server, "GitHub inbox is monitoring; the dashboard and queue commands remain available.");
+            }
+            var executable = Environment.ProcessPath
+                ?? Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "PrCopilot.exe" : "PrCopilot");
+            return InboxJson.SerializeForModel(NextStepReply(await work, recorded, longPoll, coordinator.ProfileDirectory, executable));
+        }
+        catch (OperationCanceledException) when (!coordinator.IsRunning && !cancellationToken.IsCancellationRequested)
+        {
+            return InboxJson.Serialize(new { action = "stop", message = "Inbox monitoring stopped; the queue is preserved." });
+        }
+    }
+
+    internal static object NextStepReply(InboxWork result, List<InboxTriageResult>? recorded, bool longPoll,
+        string profileDirectory, string executablePath)
+    {
+        var action = !result.IsRunning ? "stop" : result.Idle ? "idle" : result.Triage.Count > 0 ? "triage" :
+            longPoll || result.NewAttention.Count > 0 || result.Engagements.Count > 0 || result.NewPollFailure ? "queue_changed" : "wait";
+        return new
+        {
+            action,
+            recorded,
+            work = result,
+            waitCommand = action == "wait" ? InboxWaiter.PowerShellCommand(executablePath, profileDirectory) : null,
+            instructions = action switch
+            {
+                "triage" => "Decide each packet from its own fields and send every decision as decisionsJson on your next " +
+                    "gh_inbox_next_step call with this revision. Use uncertain when watchAllowed is false; add personalSignalException " +
+                    "with evidenceUrls when personalSignalExceptionRequired and not recommending should_address. A packet with " +
+                    "autoReview is an automatically reviewed pull request: follow its autoReview text, and decide it only if that text " +
+                    "says to. Mention newAttention and engagement changes briefly. " + AutoLines + " Never launch workers automatically.",
+                "wait" => "Nothing needs attention. Unless the gh-inbox-waiter shell is still running, start waitCommand with the " +
+                    "powershell tool in async mode and shellId gh-inbox-waiter. Then end your turn without commenting and without " +
+                    "calling gh_inbox_next_step; the shell exits when there is new work, and its completion is your cue to call " +
+                    "gh_inbox_next_step with this revision. If it reports no manager or a lost connection, call gh_inbox_start.",
+                "idle" => "Nothing changed. Call gh_inbox_next_step again with this revision without commenting.",
+                "stop" => "Monitoring stopped; the queue is preserved.",
+                _ => "Mention newAttention, engagement changes, and a newPollFailure briefly. " + AutoLines + " Then call " +
+                    "gh_inbox_next_step with this revision. Never launch workers automatically."
+            }
+        };
+    }
+
+    // Auto reviews run unattended, so these lines are how the user learns which pull requests were touched.
+    private const string AutoLines = "Print each engagement with auto true as its own line with its pull and url: " +
+        "\"🤖 Auto review started: <pull> <url>\" while its status is launching or active, otherwise " +
+        "\"🤖 Auto review finished: <pull> <url>: <summary>\".";
+
+    // The Copilot CLI cancels an MCP request after 60 minutes; ending a long poll earlier keeps an idle wait from surfacing as an error.
+    private static readonly TimeSpan IdleAfter = TimeSpan.FromMinutes(55);
+
+    [McpServerTool(Name = "gh_inbox_list"), Description("Inspect any page of the durable queue without starting a monitor. Views: all, ready, triage, active, watch, history, snoozed, auto.")]
+    public Task<string> List(string profileDirectory, string view = "all", string? search = null, int offset = 0,
+        int limit = 100, CancellationToken cancellationToken = default) =>
+        Send(profileDirectory, new InboxRpcRequest
+        {
+            Operation = InboxRpcOperation.Snapshot,
+            Query = new InboxQuery { View = view, Search = search, Offset = offset, Limit = limit }
+        }, cancellationToken);
+
+    [McpServerTool(Name = "gh_inbox_get"), Description("Get an inbox item's evidence, local state, and version by stable ID. This does not engage the item.")]
+    public Task<string> Get(string profileDirectory, string itemId, CancellationToken cancellationToken = default) =>
+        Send(profileDirectory, new InboxRpcRequest { Operation = InboxRpcOperation.GetItem, ItemId = itemId }, cancellationToken);
+
+    [McpServerTool(Name = "gh_inbox_triage"), Description("Record one evidence-backed triage decision for an exact item version; prefer decisionsJson on gh_inbox_next_step for batches. decisionJson requires recommendation (should_address/watch/uncertain), summary, reasons, confidence; optional evidenceUrls, urgent, personalSignalException. This cannot launch a worker.")]
+    public async Task<string> Triage(string profileDirectory, string itemId, long expectedVersion, string decisionJson,
+        CancellationToken cancellationToken = default) =>
+        ItemReply(await InboxRuntime.SendAsync(profileDirectory, new InboxRpcRequest
+        {
+            Operation = InboxRpcOperation.Triage,
+            ItemId = itemId,
+            ExpectedVersion = expectedVersion,
+            Decision = InboxJson.Deserialize<InboxTriageDecision>(decisionJson)
+        }, cancellationToken));
+
+    [McpServerTool(Name = "gh_inbox_action"), Description("Apply a local queue action: pin, unpin, snooze, unsnooze, dismiss, reopen, mark_done, retry. Requires the displayed item version. Does not mark GitHub notifications read or post anything.")]
+    public async Task<string> Action(string profileDirectory, string itemId, long expectedVersion, string operation,
+        string? note = null, int? pinOrder = null, DateTimeOffset? snoozedUntil = null,
+        CancellationToken cancellationToken = default) =>
+        ItemReply(await InboxRuntime.SendAsync(profileDirectory, new InboxRpcRequest
+        {
+            Operation = InboxRpcOperation.Command,
+            Command = new InboxQueueCommand
+            {
+                ItemId = itemId,
+                ExpectedVersion = expectedVersion,
+                Operation = InboxJson.Deserialize<InboxQueueOperation>(JsonSerializer.Serialize(operation)),
+                Note = note,
+                PinOrder = pinOrder,
+                SnoozedUntil = snoozedUntil
+            }
+        }, cancellationToken));
+
+    [McpServerTool(Name = "gh_inbox_engage"), Description("Ask the user to approve a handoff and new interactive Copilot tab for this exact item. Never call automatically just because triage recommends engagement. Approval here does not permit GitHub writes.")]
+    public async Task<string> Engage(McpServer server, string profileDirectory, string itemId, long expectedVersion,
+        string? instructions = null, CancellationToken cancellationToken = default)
+    {
+        var current = await InboxRuntime.SendAsync(profileDirectory,
+            new InboxRpcRequest { Operation = InboxRpcOperation.GetItem, ItemId = itemId }, cancellationToken);
+        if (!current.Success || current.Item == null)
+            return InboxJson.Serialize(current);
+        if (current.Item.Version != expectedVersion)
+            throw new InvalidOperationException("The item changed. Refresh its details before requesting engagement.");
+        var approved = await Approve(server,
+            $"Open a separate Copilot engagement tab for {current.Item.Evidence.Repository}#{current.Item.Evidence.Number} " +
+            $"({current.Item.Evidence.Title})? GitHub posting will still require separate approval.",
+            "Open engagement tab", cancellationToken);
+        if (!approved)
+            return InboxJson.Serialize(new { action = "cancelled", message = "No engagement was launched." });
+        return await Send(profileDirectory, new InboxRpcRequest
+        {
+            Operation = InboxRpcOperation.Engage,
+            ItemId = itemId,
+            ExpectedVersion = expectedVersion,
+            UserApproved = true,
+            Instructions = instructions
+        }, cancellationToken);
+    }
+
+    [McpServerTool(Name = "gh_inbox_worker"), Description("Inspect an engagement, or explicitly reopen its recorded Copilot session. resume=true asks for approval and uses the same worker UUID, not a duplicate engagement.")]
+    public async Task<string> Worker(McpServer server, string profileDirectory, string engagementId, bool resume = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (resume && !await Approve(server, "Reopen the recorded worker session? Use its existing tab instead if it is still open.",
+            "Reopen worker tab", cancellationToken))
+            return InboxJson.Serialize(new { action = "cancelled" });
+        return await Send(profileDirectory, new InboxRpcRequest
+        {
+            Operation = resume ? InboxRpcOperation.ResumeWorker : InboxRpcOperation.GetEngagement,
+            EngagementId = engagementId,
+            UserApproved = resume
+        }, cancellationToken);
+    }
+
+    [McpServerTool(Name = "gh_inbox_cancel_engagement"), Description("Cancel tracking an engagement with explicit approval, retaining its unresolved obligation. Does not kill its terminal or Copilot process. Late worker completion cannot erase newer work.")]
+    public async Task<string> CancelEngagement(McpServer server, string profileDirectory, string engagementId, string reason,
+        CancellationToken cancellationToken = default)
+    {
+        if (!await Approve(server, "Cancel this engagement and retain the item in the queue? Close its worker tab yourself if it is still running.",
+            "Cancel engagement", cancellationToken))
+            return InboxJson.Serialize(new { action = "cancelled", message = "Engagement state was not changed." });
+        return await Send(profileDirectory, new InboxRpcRequest
+        {
+            Operation = InboxRpcOperation.CancelEngagement,
+            EngagementId = engagementId,
+            UserApproved = true,
+            Instructions = reason
+        }, cancellationToken);
+    }
+
+    [McpServerTool(Name = "gh_inbox_report"), Description("Worker callback. Read the assigned handoff envelope and persist a versioned report before delivering it to the manager. If the manager is offline, explicitly returns saved_offline for replay on resume.")]
+    public async Task<string> Report(string envelopePath, string reportJson, CancellationToken cancellationToken = default)
+    {
+        var envelope = InboxHandoffFiles.ReadEnvelope(envelopePath);
+        var report = InboxJson.Deserialize<InboxWorkerReport>(reportJson);
+        var path = await InboxHandoffFiles.PersistReportAsync(envelope.Engagement, report, cancellationToken);
+        try
+        {
+            var response = await InboxRuntime.SendAsync(envelope.Engagement.ProfileDirectory,
+                new InboxRpcRequest { Operation = InboxRpcOperation.Report, Report = report }, cancellationToken);
+            return InboxJson.Serialize(new { action = response.Success ? "reported" : "rejected", reportPath = path, response });
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException)
+        {
+            DebugLogger.Error("InboxOfflineReport", ex);
+            return InboxJson.Serialize(new
+            {
+                action = "saved_offline",
+                reportPath = path,
+                message = "Report is durable but has not been delivered. The manager will reconcile it when resumed.",
+                error = ex.Message
+            });
+        }
+    }
+
+    [McpServerTool(Name = "gh_inbox_history"), Description("Inspect local queue decisions/actions and their reasons, without changing GitHub or starting monitoring.")]
+    public Task<string> History(string profileDirectory, string? itemId = null, CancellationToken cancellationToken = default) =>
+        Send(profileDirectory, new InboxRpcRequest { Operation = InboxRpcOperation.History, ItemId = itemId }, cancellationToken);
+
+    [McpServerTool(Name = "gh_inbox_refresh"), Description("Request an inbox refresh. Server-required poll intervals and retry backoff still apply.")]
+    public async Task<string> Refresh(string profileDirectory, CancellationToken cancellationToken = default) =>
+        StatusReply(await InboxRuntime.SendAsync(profileDirectory, new InboxRpcRequest { Operation = InboxRpcOperation.Refresh }, cancellationToken));
+
+    [McpServerTool(Name = "gh_inbox_show"), Description("Open the inbox dashboard for an existing profile. Does not start notification monitoring.")]
+    public async Task<string> Show(string profileDirectory, CancellationToken cancellationToken = default)
+    {
+        await InboxDashboardLauncher.LaunchAsync(InboxPaths.ValidateProfile(profileDirectory), cancellationToken);
+        return InboxJson.Serialize(new { action = "viewer_opened", profileDirectory });
+    }
+
+    [McpServerTool(Name = "gh_inbox_stop"), Description("Stop the inbox manager and release its ownership. Queue and worker artifacts are retained; independent worker tabs are not terminated.")]
+    public async Task<string> Stop(string profileDirectory, CancellationToken cancellationToken = default) =>
+        StatusReply(await InboxRuntime.SendAsync(profileDirectory, new InboxRpcRequest { Operation = InboxRpcOperation.Stop }, cancellationToken));
+
+    // The dashboard needs full RPC responses; model-facing replies only need the outcome.
+    internal static string StatusReply(InboxRpcResponse response) => InboxJson.SerializeForModel(new
+    {
+        response.Success,
+        response.Error,
+        isRunning = response.Snapshot?.IsRunning,
+        lastPollAt = response.Snapshot?.Poll.LastSuccessAt,
+        pollError = response.Snapshot?.Poll.Error
+    });
+
+    internal static string ItemReply(InboxRpcResponse response) => InboxJson.SerializeForModel(new
+    {
+        response.Success,
+        response.Error,
+        item = response.Item is { } item
+            ? new { item.Id, item.Version, item.State, item.PinOrder, item.SnoozedUntil, item.Note }
+            : null
+    });
+
+    private static async Task<string> Send(string profileDirectory, InboxRpcRequest request, CancellationToken cancellationToken) =>
+        InboxJson.Serialize(await InboxRuntime.SendAsync(profileDirectory, request, cancellationToken));
+
+    private static async Task<bool> Approve(McpServer server, string question, string affirmative, CancellationToken cancellationToken)
+    {
+        var choice = await ElicitationHelper.ElicitChoiceAsync(server, new MonitorAction
+        {
+            Action = "ask_user",
+            Question = question,
+            Choices = [affirmative, "Cancel"]
+        }, cancellationToken);
+        return !choice.IsFreeform && choice.Value == affirmative;
+    }
+}

@@ -70,23 +70,28 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "📂 Installing to $InstallDir..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
-# Rename running binary with next available .old.N suffix
-if (Test-Path $ExePath) {
-    $n = 0
-    do {
-        $bakTarget = if ($n -eq 0) {
-            Join-Path $InstallDir "PrCopilot.old$ext"
-        } else {
-            Join-Path $InstallDir "PrCopilot.old.$n$ext"
+# Rename every existing staged file (exe, pdb, etc.) with next available .old.N suffix before
+# copying. Windows allows renaming a file a running process still has open (e.g. a loaded pdb)
+# even though overwriting it in place is refused, so this works without closing other instances.
+Get-ChildItem -Path $StagingDir -File | ForEach-Object {
+    $existingTarget = Join-Path $InstallDir $_.Name
+    if (Test-Path $existingTarget) {
+        $n = 0
+        do {
+            $bakTarget = if ($n -eq 0) {
+                Join-Path $InstallDir "$($_.BaseName).old$($_.Extension)"
+            } else {
+                Join-Path $InstallDir "$($_.BaseName).old.$n$($_.Extension)"
+            }
+            $n++
+        } while (Test-Path $bakTarget)
+        try {
+            Rename-Item $existingTarget $bakTarget -Force
+            Write-Host "  Renamed $($_.Name) → $(Split-Path $bakTarget -Leaf)" -ForegroundColor DarkGray
+        } catch {
+            Write-Warning "Could not rename existing $($_.Name). Close any running instances and retry."
+            exit 1
         }
-        $n++
-    } while (Test-Path $bakTarget)
-    try {
-        Rename-Item $ExePath $bakTarget -Force
-        Write-Host "  Renamed $exeName → $(Split-Path $bakTarget -Leaf)" -ForegroundColor DarkGray
-    } catch {
-        Write-Warning "Could not rename existing binary. Close any running instances and retry."
-        exit 1
     }
 }
 

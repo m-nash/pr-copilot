@@ -16,13 +16,15 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.3" />
     <PackageReference Include="ModelContextProtocol" Version="1.1.0" />
     <PackageReference Include="Terminal.Gui" Version="2.0.0" />
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="..\..\skills\pr-monitor\SKILL.md" Link="Resources\SKILL.md" />
+    <EmbeddedResource Include="..\..\skills\pr-monitor\SKILL.md" LogicalName="PrCopilot.Skills.PrMonitor.md" />
+    <EmbeddedResource Include="..\..\skills\gh-inbox\SKILL.md" LogicalName="PrCopilot.Skills.GhInbox.md" />
   </ItemGroup>
 
 </Project>

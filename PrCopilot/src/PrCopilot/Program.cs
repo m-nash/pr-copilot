@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Console;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
+using PrCopilot.Inbox;
 using PrCopilot.Services;
 using PrCopilot.Tools;
 using PrCopilot.Viewer;
@@ -66,23 +67,9 @@ if (args.Contains("--setup"))
         ?? Path.Combine(AppContext.BaseDirectory, exeName);
     var copilotHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".copilot");
 
-    // 1. Extract embedded SKILL.md
-    var skillDir = Path.Combine(copilotHome, "skills", "pr-monitor");
-    Directory.CreateDirectory(skillDir);
-    var skillPath = Path.Combine(skillDir, "SKILL.md");
     var assembly = Assembly.GetExecutingAssembly();
-    var resourceName = assembly.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("SKILL.md"));
-    if (resourceName != null)
-    {
-        using var stream = assembly.GetManifestResourceStream(resourceName)!;
-        using var fs = File.Create(skillPath);
-        stream.CopyTo(fs);
+    foreach (var skillPath in SkillInstaller.Install(assembly, copilotHome))
         Console.WriteLine($"✅ SKILL.md → {skillPath}");
-    }
-    else
-    {
-        Console.Error.WriteLine("⚠️ SKILL.md resource not found in assembly");
-    }
 
     // 2. Update mcp-config.json
     var configPath = Path.Combine(copilotHome, "mcp-config.json");
@@ -116,6 +103,60 @@ if (args.Contains("--setup"))
     Console.WriteLine();
     Console.WriteLine("💡 Optional: Install Playwright MCP for full CI rerun automation:");
     Console.WriteLine("   copilot -i \"mcp add playwright -- npx -y @playwright/mcp@latest --browser msedge\"");
+    return;
+}
+
+if (args.Contains("--inbox-check"))
+{
+    var sessionIndex = Array.IndexOf(args, "--session-folder");
+    if (sessionIndex < 0 || sessionIndex + 1 >= args.Length)
+        throw new ArgumentException("Usage: PrCopilot --inbox-check --session-folder <Copilot-session-directory>");
+    Console.WriteLine(InboxLocalCheck.Run(args[sessionIndex + 1]));
+    return;
+}
+
+if (args.Contains("--inbox-viewer"))
+{
+    var profileIndex = Array.IndexOf(args, "--profile");
+    if (profileIndex < 0 || profileIndex + 1 >= args.Length)
+        throw new ArgumentException("Usage: PrCopilot --inbox-viewer --profile <profile-directory>");
+    InboxViewer.Run(InboxPaths.ValidateProfile(args[profileIndex + 1]));
+    return;
+}
+
+if (args.Contains("--inbox-wait"))
+{
+    var profileIndex = Array.IndexOf(args, "--profile");
+    if (profileIndex < 0 || profileIndex + 1 >= args.Length)
+        throw new ArgumentException("Usage: PrCopilot --inbox-wait --profile <profile-directory>");
+    Environment.ExitCode = await InboxWaiter.RunAsync(InboxPaths.ValidateProfile(args[profileIndex + 1]), Console.Out,
+        CancellationToken.None);
+    return;
+}
+
+if (args.Contains("--inbox-cleanup-signal-bodies"))
+{
+    var profileIndex = Array.IndexOf(args, "--profile");
+    if (profileIndex < 0 || profileIndex + 1 >= args.Length)
+        throw new ArgumentException("Usage: PrCopilot --inbox-cleanup-signal-bodies --profile <profile-directory>");
+    var profile = InboxPaths.ValidateProfile(args[profileIndex + 1]);
+    var account = InboxStore.ReadStoredAccount(profile);
+    using var store = new InboxStore(profile, account);
+    var dbPath = Path.Combine(profile, "queue.db");
+    var beforeFileBytes = new FileInfo(dbPath).Length;
+    var results = store.DeduplicateSignalBodies();
+    if (results.Count > 0)
+        store.Vacuum();
+    Console.WriteLine(InboxJson.Serialize(new
+    {
+        profile,
+        itemsChanged = results.Count,
+        beforeBytes = results.Sum(r => (long)r.BeforeBytes),
+        afterBytes = results.Sum(r => (long)r.AfterBytes),
+        beforeFileBytes,
+        afterFileBytes = new FileInfo(dbPath).Length,
+        items = results
+    }));
     return;
 }
 
@@ -224,6 +265,7 @@ try
     {
         DebugLogger.Log("Shutdown", "MCP server stopping, notifying viewers");
         MonitorFlowTools.NotifyShutdown();
+        InboxRuntime.NotifyShutdown();
     });
 
     await app.RunAsync();
