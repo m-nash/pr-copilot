@@ -80,6 +80,40 @@ public class PrStatusFetcherTests : IDisposable
     }
 
     [Fact]
+    public async Task FetchUnresolvedCommentsAsync_GivesAutoModeTheWholeThread()
+    {
+        _gh.RespondToPages("graphql", """
+            {"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"c"},"nodes":[
+              {"id":"thread-1","isResolved":false,"isOutdated":false,
+               "comments":{"totalCount":2,"nodes":[
+                 {"databaseId":1,"author":{"login":"reviewer","__typename":"User"},"authorAssociation":"MEMBER","body":"Please add a guard","url":"https://github.com/owner/repo/pull/42#discussion_r1","path":"src/File.cs","line":10},
+                 {"databaseId":2,"author":{"login":"teammate","__typename":"User"},"authorAssociation":"MEMBER","body":"Could you add a test too?","url":"https://github.com/owner/repo/pull/42#discussion_r2","path":"src/File.cs","line":10}]},
+               "lastReply":{"nodes":[{"author":{"login":"teammate","__typename":"User"},"authorAssociation":"MEMBER","createdAt":"2026-12-10T00:00:00Z"}]}}
+            ]}}}}}
+            """);
+        var state = new MonitorState
+        {
+            Host = "msft.ghe.com",
+            Owner = "owner",
+            Repo = "repo",
+            PrNumber = 42,
+            PrAuthor = "author",
+            CurrentUser = "author",
+            AutoMode = true,
+            SessionFolder = Path.GetTempPath(),
+            UnresolvedComments = await PrStatusFetcher.FetchUnresolvedCommentsAsync(new GitHubRepo("msft.ghe.com", "owner", "repo"), 42, "author", "author")
+        };
+
+        var action = MonitorTransitions.BuildTerminalAction(state, TerminalStateType.NewComment);
+
+        Assert.Equal("auto_address_comments", action.Task);
+        Assert.Contains("Could you add a test too?", JsonSerializer.Serialize(action.Context));
+        Assert.Contains(_gh.ReadRequests(), r => r.Any(arg => arg.Contains("comments(first: 100)", StringComparison.Ordinal)));
+        // The agent's shell may hold a github.com token that gh would send to the enterprise host.
+        Assert.DoesNotContain("gh api", action.Instructions);
+    }
+
+    [Fact]
     public async Task FetchCheckRunsAsync_CountsFailedCheckRunBeyondFirstPage()
     {
         _gh.RespondToPages("repos/owner/repo/commits/head-sha/check-runs",

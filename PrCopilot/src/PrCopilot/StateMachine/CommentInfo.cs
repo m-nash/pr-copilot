@@ -29,4 +29,6 @@ public class CommentInfo
     /// <summary>When the last reply was posted (UTC). Used to compare against approval timestamp.</summary>
     public DateTime? LastReplyAt { get; set; }
     public int ReplyCount { get; set; }
+    /// <summary>The thread's comments, oldest first (up to 100), so the agent never needs gh to read the conversation.</summary>
+    public List<ThreadComment> Thread { get; set; } = [];
 }

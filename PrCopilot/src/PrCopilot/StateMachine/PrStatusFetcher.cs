@@ -262,7 +262,7 @@ public static class PrStatusFetcher
     public static async Task<List<CommentInfo>> FetchUnresolvedCommentsAsync(GitHubRepo repo, int prNumber, string prAuthor = "", string currentUser = "")
     {
         // Use GraphQL to get review threads with resolution status
-        // Fetch first comment (original) and last comment (to check who replied last).
+        // Fetch the thread's comments (the first is the original) and the last comment (to check who replied last).
         // gh --paginate follows reviewThreads pages through $endCursor and pageInfo.
         var query = $$"""
             query($endCursor: String) {
@@ -274,7 +274,7 @@ public static class PrStatusFetcher
                       id
                       isResolved
                       isOutdated
-                      comments(first: 1) {
+                      comments(first: 100) {
                         totalCount
                         nodes {
                           databaseId
@@ -374,7 +374,10 @@ public static class PrStatusFetcher
                 LastReplyAuthor = lastReplyAuthor,
                 LastReplyAuthorAssociation = lastReplyAuthorAssociation,
                 LastReplyAt = lastReplyAt,
-                ReplyCount = totalCount - 1
+                ReplyCount = totalCount - 1,
+                Thread = [.. nodes.EnumerateArray().Select(node => new ThreadComment(
+                    node.TryGetProperty("author", out var threadAuthor) ? NormalizeBotLogin(threadAuthor) : "",
+                    node.TryGetProperty("body", out var threadBody) && threadBody.ValueKind == JsonValueKind.String ? threadBody.GetString() ?? "" : ""))]
             });
         }
 

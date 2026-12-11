@@ -3779,7 +3779,7 @@ public class StateMachineTests
     }
 
     [Fact]
-    public void BuildAutoAddressInstructions_EnterpriseHost_PointsAgentCommandsAtHost()
+    public void BuildAutoAddressInstructions_EnterpriseHost_NamesHostWithoutAgentGhCommands()
     {
         var state = CreateState();
         state.Host = "msft.ghe.com";
@@ -3787,7 +3787,7 @@ public class StateMachineTests
         var instructions = MonitorTransitions.BuildAutoAddressInstructions(state);
 
         Assert.Contains("local clone of msft.ghe.com/test-owner/test-repo", instructions);
-        Assert.Contains("gh api graphql --hostname msft.ghe.com -f query='query { node(id:", instructions);
+        Assert.DoesNotContain("--hostname", instructions);
     }
 
     #endregion
