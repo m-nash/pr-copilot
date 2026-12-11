@@ -1,7 +1,12 @@
 // Licensed under the MIT License.
 
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
+
+// gh writes UTF-8 whatever the console code page is.
+Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
+Console.SetError(new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(false)) { AutoFlush = true });
 
 var captureFile = Environment.GetEnvironmentVariable("PR_COPILOT_TEST_GH_CAPTURE")
     ?? throw new InvalidOperationException("Missing test argument capture file.");
