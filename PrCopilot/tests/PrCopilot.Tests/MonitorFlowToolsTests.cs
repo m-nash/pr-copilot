@@ -1562,6 +1562,31 @@ public class MonitorFlowToolsTests : IDisposable
     }
 
     [Fact]
+    public async Task AutoResultsApplier_FollowUpIssueOnAnotherHost_GoesToUserWithoutReply()
+    {
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        _gh.RespondToPages($"repos/{owner}/repo/issues/7", """{"number":7}""");
+        var state = CreateAutoCommentState(owner, "follow-up");
+        state.Host = "msft.ghe.com";
+        state.PrUrl = $"https://msft.ghe.com/{owner}/repo/pull/42";
+        MonitorTransitions.BuildTerminalAction(state, TerminalStateType.NewComment);
+        MonitorTransitions.ProcessEvent(state, "comments_processed", null, JsonSerializer.Serialize(new
+        {
+            results = new object[]
+            {
+                new { comment_id = "follow-up", decision = "follow_up", reply_text = "Tracked separately", evidence = "The PR description limits it to renames", issue_url = $"https://github.com/{owner}/repo/issues/7" }
+            }
+        }));
+
+        await AutoResultsApplier.ApplyAsync(state, TimeSpan.Zero);
+
+        var result = Assert.Single(state.PendingAutoResults);
+        Assert.Equal(AutoCommentResult.NeedsUser, result.Decision);
+        Assert.Contains("is on github.com", result.Reason);
+        Assert.DoesNotContain(_gh.ReadRequests(), r => r.Length > 1 && r[1].EndsWith("/replies", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task AutoResultsApplier_ResolveFails_HandsOnlyHumanThreadsToUser()
     {
         _gh.PauseResolveRequests();

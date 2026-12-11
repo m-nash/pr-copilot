@@ -150,6 +150,14 @@ internal static class AutoResultsApplier
                 continue;
             }
 
+            // Only shorthand references belong to the PR's host; checking a link to another host there would confirm an unrelated issue.
+            if (Uri.TryCreate(result.IssueUrl!.Trim(), UriKind.Absolute, out var issueUri) &&
+                !issueUri.Host.Equals(state.Host, StringComparison.OrdinalIgnoreCase))
+            {
+                result.HandToUser($"follow-up issue {result.IssueUrl} is on {issueUri.Host}, not {state.Host} where the PR is");
+                continue;
+            }
+
             if (!await PrStatusFetcher.IssueExistsAsync(new GitHubRepo(state.Host, owner, repo), number))
             {
                 result.HandToUser($"follow-up issue {owner}/{repo}#{number} could not be found");
