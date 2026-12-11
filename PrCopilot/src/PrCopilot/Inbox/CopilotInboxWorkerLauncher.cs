@@ -84,7 +84,7 @@ internal sealed class CopilotInboxWorkerLauncher : IInboxWorkerLauncher
             $"Read the explicit envelope \"{engagement.EnvelopePath}\" and handoff \"{engagement.HandoffPath}\". " +
             "Before any network access or delegation follow any verbatim NETWORK RESTRICTIONS in the handoff and forward them to subagents. " +
             "Report active using gh_inbox_report(envelopePath, reportJson) with the captured IDs/generation and next sequence before per-item work. " +
-            "Then follow the handoff's required pr-review/repo-finder skills and exact-draft posting approval gates. " +
+            "Then follow the handoff's review workflow and exact-draft posting approval gates. " +
             "Do not start a manager or inherit its conversation. Missing skills/tools must remain visibly blocked.";
         var start = new ProcessStartInfo
         {

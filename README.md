@@ -18,7 +18,7 @@ An MCP server that monitors GitHub pull requests through GitHub Copilot CLI. It 
 
 ## Requirements
 
-- [GitHub CLI (`gh`)](https://cli.github.com/) — authenticated with repo access
+- [GitHub CLI (`gh`)](https://cli.github.com/) — authenticated with repo access. To monitor PRs on another GitHub host, such as GitHub Enterprise Cloud (`msft.ghe.com`) or GitHub Enterprise Server, also run `gh auth login --hostname <host>`.
 - [GitHub Copilot CLI](https://docs.github.com/en/copilot/github-copilot-in-the-cli)
 
 ### Platform support
@@ -112,10 +112,12 @@ The `pr-monitor` skill activates automatically on:
 - "monitor the PR", "watch the PR", "check PR status", etc.
 - A direct PR link or PR number (assumes the current repo)
 
+PRs on other GitHub hosts work the same way; the agent passes the PR URL's hostname as `host`. "Monitor all my PRs" covers github.com only. Every `gh` call for a PR is pinned to its host, and outside github.com pr-copilot removes token environment variables (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) so `gh` uses only the credentials stored for that host. This keeps the github.com token the Copilot CLI injects from being sent anywhere else.
+
 ### What happens
 
 1. **pr_monitor_start** — fetches PR info, launches the TUI viewer, begins polling
-2. **Polling loop** — checks CI status, reviews, comments every 30–120 seconds
+2. **Polling loop** — checks CI status, reviews, comments every 30–120 seconds. Comments from CI bots are skipped, except review threads from GitHub Actions workflows (posted as `github-actions[bot]`), such as an automated re-review.
 3. **Terminal state detected** — the state machine presents choices to you:
    - 💬 New comment → Address / Explain / Handle myself
    - ❌ CI failure → Investigate / Re-run failed / Handle myself
@@ -135,7 +137,7 @@ Auto mode is for leaving a PR unattended. Ask for it when you start monitoring, 
 - **Approved and green** — squash-merges once no reviewer still owes a reply to auto mode's pushback. If a branch policy rejects the merge, auto mode retries after approvals, checks, or commits change, and every 15 minutes otherwise; it never uses `--admin`.
 - **Stale approvals** — re-requests review on GitHub instead of sending a message.
 
-Each CI or conflict action runs at most once per commit, and after two automatic pushes in a row without green CI, auto mode asks you. It acts only on threads from the repository's owners, members, and collaborators (and Copilot's reviewer), because anyone can comment on a public PR; other threads come back to you. It stops replying on a thread after two replies and hands it to you. It doesn't re-request reviews from bots, which would loop. Threads it hands back stay with you until someone replies on them.
+Each CI or conflict action runs at most once per commit, and after two automatic pushes in a row without green CI, auto mode asks you. It acts only on threads from the repository's owners, members, and collaborators (and Copilot's reviewer), because anyone can comment on a public PR; other threads come back to you. That includes threads from GitHub Actions workflows, which can restate anyone's comment. It stops replying on a thread after two replies and hands it to you. It doesn't re-request reviews from bots, which would loop. Threads it hands back stay with you until someone replies on them.
 
 Starting monitoring again reconnects to an active session but initializes a fresh session after a monitor has stopped. Before `ready` shows a pending prompt again, it re-reads the PR: a prompt that still describes the PR is re-presented, and otherwise you get a prompt for the PR as it is now. A prompt in the middle of a comment or CI flow counts as changed only when the thread or failing checks it is about changed, so the flow's own replies and pushes don't discard it. A pending task returns `resume_pending_task` with the original action and reconciliation instructions; `ready` never marks work complete or automatically repeats a GitHub write. This also applies to multi-PR monitoring. After pushing a fix, reconnect and report the original task's completion event rather than resetting the monitor or reapplying completed work. Pending actions are retained for the lifetime of the MCP server, not across server restarts.
 
@@ -171,6 +173,8 @@ The manager imports available notifications, including read ones. Merged or clos
 **Triage never launches work automatically.** Select any item in the live dashboard or manager conversation and approve engagement. A durable handoff opens a separate interactive Copilot session in Windows Terminal; the manager stays focused on its queue. Workers use the local review skill for PR feedback or issue guidelines and report their outcomes back to the queue. Launch approval is not approval to post to GitHub.
 
 The one exception is opt-in **auto review**: pull requests that match a rule you configure (an exact bot author, an anchored title pattern, and a repository) get an unattended GA-readiness review in a hidden worker, and the manager posts its non-duplicate findings as one `COMMENT` review. A review with no findings goes to your ready queue for approval instead, once no review thread on the pull request is unresolved. See [auto review](docs/inbox.md#auto-review).
+
+Your own rules live in your inbox profile, not in the code: matching rules in `options.json`, which can auto review pull requests, review the ones people ask for in a Teams channel, or ignore them (for example, sync pull requests verified as exact copies of their source), judgment-based triage guidance in `triage-rules.md`, and personal review/repository-access steps in `review-instructions.md`. No channels or contacts are enabled by default. Ask the manager to add a rule. See [rules](docs/configuration.md#rules).
 
 SQLite state survives manager restarts. Monitoring runs only while the owning manager is open; a resumed manager reconciles worker results and catches up. Queue actions do not mark GitHub notifications read or unsubscribe from threads. Your own PRs remain the responsibility of `pr-monitor`.
 

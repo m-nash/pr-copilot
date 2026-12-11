@@ -10,6 +10,7 @@ namespace PrCopilot.Inbox;
 internal static partial class InboxHandoffFiles
 {
     internal const string NetworkRestrictionsFileName = "network-restrictions.md";
+    internal const string ReviewInstructionsFileName = "review-instructions.md";
 
     internal const string NetworkRestrictionsHeader = """
         # NETWORK RESTRICTIONS: READ FIRST
@@ -25,6 +26,8 @@ internal static partial class InboxHandoffFiles
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly StringComparison PathComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    public static string ReviewFooter(InboxAccount account) => $"🤖 {account.Login}-copilot";
 
     public static InboxEngagement CreateReservation(string profileDirectory, string managerSessionFolder,
         InboxItem item, DateTimeOffset now, string? userInstructions = null)
@@ -71,8 +74,9 @@ internal static partial class InboxHandoffFiles
             History = history
         };
         ValidateEnvelope(envelope);
-        var restrictions = await ReadNetworkRestrictionsAsync(engagement.ProfileDirectory, cancellationToken);
-        var markdown = Encode(CreateMarkdown(envelope, restrictions), MaximumHandoffBytes, "handoff");
+        var restrictions = await ReadProfileTextAsync(engagement.ProfileDirectory, NetworkRestrictionsFileName, cancellationToken);
+        var reviewInstructions = await ReadProfileTextAsync(engagement.ProfileDirectory, ReviewInstructionsFileName, cancellationToken);
+        var markdown = Encode(CreateMarkdown(envelope, restrictions, reviewInstructions), MaximumHandoffBytes, "handoff");
         var hash = Convert.ToHexStringLower(SHA256.HashData(markdown));
         if (engagement.HandoffHash is not null && engagement.HandoffHash != hash)
             throw new InvalidDataException("The reserved handoff hash does not match this immutable handoff snapshot.");
@@ -266,16 +270,16 @@ internal static partial class InboxHandoffFiles
             throw new InvalidDataException("The worker report has an invalid status or artifact references.");
     }
 
-    private static async Task<string?> ReadNetworkRestrictionsAsync(string profileDirectory, CancellationToken cancellationToken)
+    private static async Task<string?> ReadProfileTextAsync(string profileDirectory, string fileName, CancellationToken cancellationToken)
     {
-        var path = Path.Combine(profileDirectory, NetworkRestrictionsFileName);
+        var path = Path.Combine(profileDirectory, fileName);
         if (!File.Exists(path))
             return null;
         var text = NormalizeLines(await File.ReadAllTextAsync(path, cancellationToken)).Trim();
         return text.Length == 0 ? null : text;
     }
 
-    private static string CreateMarkdown(InboxHandoffEnvelope envelope, string? networkRestrictions)
+    private static string CreateMarkdown(InboxHandoffEnvelope envelope, string? networkRestrictions, string? reviewInstructions)
     {
         var engagement = envelope.Engagement;
         var item = envelope.Item;
@@ -286,7 +290,7 @@ internal static partial class InboxHandoffFiles
         if (engagement.Mode == InboxEngagementMode.Auto)
             text.AppendLine(AutoInstructions(engagement, envelope.Account));
         else
-            text.AppendLine("""
+            text.AppendLine($$"""
             # Approved GitHub inbox engagement
 
             ## Worker bootstrap and trust boundaries
@@ -302,30 +306,27 @@ internal static partial class InboxHandoffFiles
 
             ## Required workflow and approval boundaries
 
-            For any PR code review, FIRST load the installed `pr-review` skill before reading or reviewing code.
+            Follow the user's review workflow and applicable repository instructions and review skills.
             Read existing discussion and prior participation, apply its first-review or re-review workflow, and
             validate/challenge existing automated feedback instead of accepting or repeating it uncritically.
-            For an issue approach question, consult that skill's applicable `rules\global.md` and
-            `rules\repos\<owner>__<repo>.md` rule layers without inventing a fake PR.
-            Resolve these references through the installed `pr-review\SKILL.md`, rather than copying whole
-            guideline files. A missing review skill or required rule layer is a visible blocked engagement:
+            For an issue approach question, consult applicable project guidance without inventing a fake PR.
+            A missing required skill or rule layer is a visible blocked engagement:
             report `failed` with the missing path and remedy, never silently skip it or claim completion.
 
-            Use `repo-finder` for ANY repository access, including read-only access. NEVER clone directly or
-            use another session's occupied mutable workspace.
+            Use the user's repository-access workflow. Do not use another session's occupied mutable workspace.
             Launch approval is not approval to post. ALL GitHub writes, including replies and thread
             resolutions, require separate user approval of the EXACT drafts/actions shown in ONE batch,
             with file and line for inline comments. Approval is scoped to that batch, not later passes.
             Report `awaiting_user` while drafts await approval, not `completed`.
             Use only the `COMMENT` review event, never `REQUEST_CHANGES`. Use emoji-only severities.
             Append the exact footer below after a blank line to EVERY posted body, including an otherwise
-            empty review summary. Follow the installed review skill's UTF-8 round-trip verification and
+            empty review summary. Follow the user's UTF-8 round-trip verification and
             repair rules. Refresh GitHub context before acting on drafts, revalidate anchors and the PR head,
             and obtain renewed approval when changed context requires changed drafts.
 
             ```
             ---
-            🤖 m-nash-copilot
+            {{ReviewFooter(envelope.Account)}}
             ```
 
             ## Structured progress and durable outcomes
@@ -358,6 +359,10 @@ internal static partial class InboxHandoffFiles
             Result filenames are 20-digit, zero-padded positive sequences followed by `.json`.
             The manager reconciles only this engagement's registered result directory, not arbitrary sessions.
             """);
+        if (reviewInstructions != null)
+            text.AppendLine("## Profile review workflow").AppendLine()
+                .AppendLine("These user-owned instructions refine the workflow, not the approval boundaries above.")
+                .AppendLine().AppendLine(reviewInstructions).AppendLine();
         AppendJson(text, "Exact reservation and source identity", new
         {
             engagement.Id,

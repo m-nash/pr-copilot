@@ -44,7 +44,7 @@ internal static class InboxRuntime
                 var coordinator = new InboxCoordinator(store, github, new CopilotInboxWorkerLauncher(options.WorkerCommand), sessionFolder, options,
                     autoGitHub: new InboxAutoReviewGitHub(),
                     autoLauncher: new HeadlessInboxWorkerLauncher(options.WorkerCommand, InboxAutoGuardPlugin.Ensure(profile)),
-                    autoSettings: new InboxAutoReviewSettings(options.AutoReview, optionsPath));
+                    autoSettings: new InboxAutoReviewSettings(options.EffectiveAutoReview(), optionsPath, options.Rules));
                 InboxHost? owner = null;
                 try
                 {

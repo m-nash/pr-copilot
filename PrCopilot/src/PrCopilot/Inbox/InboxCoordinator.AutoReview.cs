@@ -8,8 +8,8 @@ namespace PrCopilot.Inbox;
 
 internal sealed partial class InboxCoordinator
 {
-    private const string FooterText = "🤖 m-nash-copilot";
-    private const string Footer = "\n\n---\n" + FooterText;
+    private string FooterText => InboxHandoffFiles.ReviewFooter(_store.Account);
+    private string Footer => "\n\n---\n" + FooterText;
     private const int MaxRechecks = 2;
     private const int MaxRejections = 3;
     private const int MaxResumes = 3;
@@ -148,7 +148,7 @@ internal sealed partial class InboxCoordinator
             .ToHashSet(StringComparer.Ordinal);
         var skips = _store.AutoReviewSkips();
         var searches = options.Rules.SelectMany(rule => rule.Repositories.SelectMany(repository =>
-                rule.Authors.Select(author => (Repository: repository, Author: InboxAutoReviewRule.Normalize(author)))))
+                rule.Authors.Select(author => (Repository: repository, Author: InboxRule.Normalize(author)))))
             .Distinct().ToList();
         foreach (var (repository, author) in searches)
         {
@@ -188,12 +188,12 @@ internal sealed partial class InboxCoordinator
         var jobs = _store.ListEngagements().Where(j => j.Mode == InboxEngagementMode.Auto).ToList();
         var running = jobs.Count(j => j.IsUnfinished);
         var today = jobs.Count(j => now - j.CreatedAt < TimeSpan.FromDays(1));
-        List<(InboxItem Item, InboxAutoReviewRule Rule, int Attempts)> launchable = [];
+        List<(InboxItem Item, InboxRule Rule, int Attempts)> launchable = [];
         foreach (var item in _store.ListItems()
             .Where(i => i.State == InboxItemState.AutoPending && i.ActiveEngagementId == null && !i.IsSnoozed(now))
             .OrderBy(InboxPriority.Tier).ThenBy(InboxPriority.WaitingSince).ThenBy(i => i.Id, StringComparer.Ordinal))
         {
-            var rule = options.Match(item.Evidence);
+            var rule = InboxAutoReviewRouting.RuleFor(item, options);
             if (rule == null)
                 continue;
             var attempts = jobs.Count(j => j.ItemId == item.Id && j.SignalGeneration == item.Generation &&
@@ -234,7 +234,7 @@ internal sealed partial class InboxCoordinator
     }
 
     /// <summary>Checks one pending item against GitHub and launches its worker when every gate is clear.</summary>
-    private async Task<bool> DispatchAsync(InboxItem item, InboxAutoReviewRule rule, int attempt, InboxAutoReviewOptions options,
+    private async Task<bool> DispatchAsync(InboxItem item, InboxRule rule, int attempt, InboxAutoReviewOptions options,
         DateTimeOffset enabledSince, CancellationToken cancellationToken)
     {
         var now = _clock.GetUtcNow();
@@ -245,15 +245,31 @@ internal sealed partial class InboxCoordinator
             await ReleaseWithFreshEvidenceAsync(item, "The pull request is no longer open.", cancellationToken);
             return false;
         }
+        // A person's request names the pull request directly; without one, the author and title are what make it a match.
+        var request = rule.Channel == null ? null : item.PendingSignals
+            .Where(s => s.Kind == InboxSignalKind.ChannelRequest && string.Equals(s.Target, rule.Name, StringComparison.OrdinalIgnoreCase))
+            .MaxBy(s => s.CreatedAt);
+        if (request != null)
+        {
+            var declined = pull.IsDraft ? "it is a draft"
+                : await ReviewedSinceAsync(item, request.CreatedAt, cancellationToken) ? "you reviewed it after the request" : null;
+            if (declined != null)
+            {
+                _store.DeclineChannelRequest(item.Id, item.Version, rule.Name,
+                    $"The review {request.Actor} asked for in {rule.Channel!.Label()} was not started: {declined}.", now);
+                Changed();
+                return false;
+            }
+        }
         // The title alone can be copied by a person; the author must be the rule's bot account.
-        if (pull.Author.Type != "Bot" || !rule.Authors.Any(a => InboxAutoReviewRule.SameLogin(a, pull.Author.Login)))
+        else if (pull.Author.Type != "Bot" || !rule.Authors.Any(a => InboxRule.SameLogin(a, pull.Author.Login)))
         {
             _store.SkipAutoReview(item.Id, item.Version,
                 $"Auto review skipped: @{pull.Author.Login} ({pull.Author.Type}) is not an author rule '{rule.Name}' trusts.", now);
             Changed();
             return false;
         }
-        if (!rule.TitleMatches(pull.Title))
+        else if (!rule.TitleMatches(pull.Title))
         {
             await ReleaseWithFreshEvidenceAsync(item, $"The title no longer matches auto review rule '{rule.Name}'.", cancellationToken);
             return false;
@@ -263,7 +279,7 @@ internal sealed partial class InboxCoordinator
         var initial = item.Auto?.InitialDone != true;
         var humans = pull.Reviewers.Where(r => r.Type == "User").Select(r => r.Login).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var self = humans.FirstOrDefault(login => string.Equals(login, _store.Account.Login, StringComparison.OrdinalIgnoreCase));
-        if (initial && (self != null || (pull.CreatedAt < enabledSince && (humans.Count > 0 || pull.ReviewsTruncated))))
+        if (request == null && initial && (self != null || (pull.CreatedAt < enabledSince && (humans.Count > 0 || pull.ReviewsTruncated))))
         {
             _store.SkipAutoReview(item.Id, item.Version, self != null
                 ? "Auto review skipped: you already reviewed it."
@@ -272,6 +288,16 @@ internal sealed partial class InboxCoordinator
                     : "Auto review skipped: it has more reviews than could be checked for one by a person.", now);
             Changed();
             return false;
+        }
+        if (rule.EngagePaths.Count > 0)
+        {
+            var files = await _autoGitHub.GetFilesAsync(_store.Account, repository, item.Evidence.Number, cancellationToken);
+            var engaging = rule.EngagingPaths(files.SelectMany(f => f.PreviousPath is { } previous ? [f.Path, previous] : new[] { f.Path }));
+            if (engaging.Count > 0)
+            {
+                await EngageForRuleAsync(item, rule, request, engaging, cancellationToken);
+                return false;
+            }
         }
         var gate = await AutomatedReviewGateAsync(repository, pull, options, cancellationToken);
         if (gate != null)
@@ -308,7 +334,8 @@ internal sealed partial class InboxCoordinator
                 HeadSha = pull.HeadSha,
                 BaseSha = pull.BaseSha,
                 Attempt = attempt,
-                MaxComments = options.MaxComments
+                MaxComments = options.MaxComments,
+                Request = rule.Channel == null ? null : $"a request in the '{rule.Channel.Label()}' Teams channel"
             }
         };
         var engagement = _store.ReserveEngagement(reservation, item.Version, userApproved: false, now);
@@ -369,10 +396,10 @@ internal sealed partial class InboxCoordinator
         var account = _store.Account;
         var conversation = await _autoGitHub!.GetConversationAsync(account, item.Evidence.Repository, item.Evidence.Number,
             cancellationToken);
-        var mine = conversation.Entries.Where(e => InboxAutoReviewRule.SameLogin(e.Author, account.Login))
+        var mine = conversation.Entries.Where(e => InboxRule.SameLogin(e.Author, account.Login))
             .Select(e => e.CreatedAt).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
         var replies = conversation.Entries.Where(e => e.AuthorType == "User" &&
-                !InboxAutoReviewRule.SameLogin(e.Author, account.Login) && e.CreatedAt > mine)
+                !InboxRule.SameLogin(e.Author, account.Login) && e.CreatedAt > mine)
             .OrderBy(e => e.CreatedAt).ToList();
         if (replies.Count == 0)
             return null;
@@ -550,7 +577,7 @@ internal sealed partial class InboxCoordinator
                         posted == null ? InboxAutoOutcome.NotPosted : InboxAutoOutcome.Posted,
                         posted == null
                             ? $"The auto review post was interrupted and GitHub has no copy of it. Drafts: {job.Auto!.DraftPath}"
-                            : $"Auto GA review posted (confirmed after an interruption; verify it on GitHub): {posted.Url}",
+                            : $"{job.Auto.Kind()} posted (confirmed after an interruption; verify it on GitHub): {posted.Url}",
                         LogArtifacts(job, posted == null ? [job.Auto!.DraftPath ?? ""] : [posted.Url]), _clock.GetUtcNow());
                     Changed();
                 }
@@ -653,8 +680,8 @@ internal sealed partial class InboxCoordinator
                 waitSeconds = 120,
                 reason = $"{gate} is still running; its findings must be deduplicated first."
             });
-        var anchors = InboxAutoReviewAnchors.Validate(submission.Comments,
-            await _autoGitHub.GetFilesAsync(account, repository, number, cancellationToken));
+        var files = await _autoGitHub.GetFilesAsync(account, repository, number, cancellationToken);
+        var anchors = InboxAutoReviewAnchors.Validate(submission.Comments, files);
         if (anchors.Count > 0)
             return Reject(job, anchors);
         var current = await _autoGitHub.GetConversationAsync(account, repository, number, cancellationToken);
@@ -670,9 +697,9 @@ internal sealed partial class InboxCoordinator
             var open = current.Entries.Where(e => e.Kind == "review_comment" && e.IsResolved == false && e.ThreadId != null)
                 .Select(e => e.ThreadId).Distinct(StringComparer.Ordinal).Count();
             return open == 0
-                ? Finish(job, InboxAutoOutcome.NoFindings, "Auto GA review: no new findings; ready for your approval.", "no_findings")
+                ? Finish(job, InboxAutoOutcome.NoFindings, $"{auto.Kind()}: no new findings; ready for your approval.", "no_findings")
                 : Finish(job, InboxAutoOutcome.Waiting,
-                    $"Auto GA review: no new findings, but {open} unresolved review thread{(open == 1 ? "" : "s")} " +
+                    $"{auto.Kind()}: no new findings, but {open} unresolved review thread{(open == 1 ? "" : "s")} " +
                     $"{(open == 1 ? "remains" : "remain")}, so it waits on the author.", "waiting");
         }
         var drafts = await SaveDraftsAsync(job, comments, findings, submission.Summary, cancellationToken);
@@ -686,18 +713,32 @@ internal sealed partial class InboxCoordinator
         if (latestPull.State != "OPEN")
             return Finish(job, InboxAutoOutcome.Released, "The pull request closed before the auto review was posted.", "closed", [drafts]);
         var rule = latest.Rules.FirstOrDefault(r => string.Equals(r.Name, auto.Rule, StringComparison.OrdinalIgnoreCase));
-        if (latestPull.IsDraft || latestPull.Author.Type != "Bot" || rule == null ||
-            !rule.Matches(repository, latestPull.Author.Login, latestPull.Title))
+        // A channel rule's request was for this pull request, whoever wrote it; an author rule needs its bot and title.
+        if (latestPull.IsDraft || rule == null || (rule.Channel != null ? !rule.Covers(repository)
+            : latestPull.Author.Type != "Bot" || !rule.Matches(repository, latestPull.Author.Login, latestPull.Title)))
             return Finish(job, InboxAutoOutcome.Released,
                 $"The pull request stopped qualifying for auto review before posting, so nothing was posted. Drafts: {drafts}",
                 "released", [drafts]);
+        // As at dispatch, the user's own review after the request answers it, even one submitted while the worker ran.
+        var requestedAt = item.Signals.Where(s => s.Kind == InboxSignalKind.ChannelRequest && s.Generation <= job.SignalGeneration &&
+            string.Equals(s.Target, rule.Name, StringComparison.OrdinalIgnoreCase)).Select(s => (DateTimeOffset?)s.CreatedAt).Max();
+        if (requestedAt != null && current.Entries.Any(e => e.Kind == "review" && InboxRule.SameLogin(e.Author, account.Login) &&
+            e.CreatedAt > requestedAt))
+            return Finish(job, InboxAutoOutcome.Released,
+                $"{auto.Kind()} drafted {described}, but you reviewed it yourself after the request, so nothing was posted. " +
+                $"Drafts: {drafts}", "released", [drafts]);
         if (!string.Equals(latestPull.HeadSha, pull.HeadSha, StringComparison.OrdinalIgnoreCase))
             return await RecheckAsync(job, item, latestPull, current, submission,
                 $"New commits arrived: the head moved from {Short(pull.HeadSha)} to {Short(latestPull.HeadSha)}. " +
                 "Review the new commits and re-anchor your comments.", null, cancellationToken);
+        // Changes the rule wants the user to confirm can arrive after dispatch chose an unattended review.
+        if (rule.EngagingPaths(files.SelectMany(f => f.PreviousPath is { } moved ? [f.Path, moved] : new[] { f.Path })).Count > 0)
+            return Finish(job, InboxAutoOutcome.Drafted,
+                $"{auto.Kind()} drafted {described}, but the pull request now changes files rule '{rule.Name}' marks for a review " +
+                $"you confirm, so nothing was posted. Drafts: {drafts}", "drafted", [drafts]);
         if (!latest.Post || !auto.Post)
             return Finish(job, InboxAutoOutcome.Drafted,
-                $"Auto GA review drafted {described}; posting is off, so nothing was posted. Drafts: {drafts}", "drafted", [drafts]);
+                $"{auto.Kind()} drafted {described}; posting is off, so nothing was posted. Drafts: {drafts}", "drafted", [drafts]);
 
         var marker = InboxAutoReviewState.Marker(job.Id);
         var review = new InboxAutoReviewData.ReviewPost(pull.HeadSha, ReviewBody(marker, findings),
@@ -727,7 +768,7 @@ internal sealed partial class InboxCoordinator
         {
             var drafts = await SaveDraftsAsync(job, submission.Comments, submission.GeneralFindings, submission.Summary, cancellationToken);
             return Finish(job, InboxAutoOutcome.NotPosted,
-                $"Auto GA review drafted {Describe(submission.Comments.Count, submission.GeneralFindings.Count)}, but the pull " +
+                $"{job.Auto!.Kind()} drafted {Describe(submission.Comments.Count, submission.GeneralFindings.Count)}, but the pull " +
                 $"request kept changing, so nothing was posted. Drafts: {drafts}", "failed", [drafts]);
         }
         current ??= await _autoGitHub!.GetConversationAsync(_store.Account, item.Evidence.Repository, item.Evidence.Number,
@@ -773,9 +814,10 @@ internal sealed partial class InboxCoordinator
             PostState = InboxAutoPostState.Posted,
             ReviewId = posted.Id,
             ReviewUrl = posted.Url,
-            CommentCount = review.Comments.Count
+            CommentCount = review.Comments.Count,
+            GeneralCount = findings
         });
-        var summary = $"Auto GA review posted {Describe(review.Comments.Count, findings)}: {posted.Url}" +
+        var summary = $"{job.Auto!.Kind()} posted {Describe(review.Comments.Count, findings)}: {posted.Url}" +
             (problems.Count == 0 ? "" : $" Check it on GitHub: {string.Join("; ", problems.Take(5))}.");
         return Finish(job, InboxAutoOutcome.Posted, summary, "posted", [posted.Url, drafts]);
     }
@@ -828,7 +870,7 @@ internal sealed partial class InboxCoordinator
     }
 
     // The worker dedupes by meaning; this only drops exact repeats it could not have intended.
-    private static List<InboxAutoSubmission.Comment> Deduplicate(IEnumerable<InboxAutoSubmission.Comment> comments,
+    private List<InboxAutoSubmission.Comment> Deduplicate(IEnumerable<InboxAutoSubmission.Comment> comments,
         InboxAutoReviewData.Conversation conversation)
     {
         var existing = conversation.Entries.Where(e => e.Kind == "review_comment" && e.Path != null)
@@ -838,7 +880,7 @@ internal sealed partial class InboxCoordinator
             .ToList();
     }
 
-    private static string Normalize(string body)
+    private string Normalize(string body)
     {
         var text = body.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
         if (text.EndsWith(FooterText, StringComparison.Ordinal))
@@ -850,7 +892,7 @@ internal sealed partial class InboxCoordinator
         string.Equals(actual.Replace("\r\n", "\n", StringComparison.Ordinal).Trim(),
             expected.Replace("\r\n", "\n", StringComparison.Ordinal).Trim(), StringComparison.Ordinal);
 
-    private static string ReviewBody(string marker, IEnumerable<string> findings)
+    private string ReviewBody(string marker, IEnumerable<string> findings)
     {
         var text = new StringBuilder(marker);
         foreach (var finding in findings)
@@ -858,7 +900,7 @@ internal sealed partial class InboxCoordinator
         return text.Append(Footer).ToString();
     }
 
-    private static string WithFooter(string body)
+    private string WithFooter(string body)
     {
         var text = body.Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd();
         return text.EndsWith(FooterText, StringComparison.Ordinal) ? text : text + Footer;

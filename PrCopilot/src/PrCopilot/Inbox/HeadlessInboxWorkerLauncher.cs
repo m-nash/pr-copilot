@@ -128,10 +128,12 @@ internal sealed class HeadlessInboxWorkerLauncher(IReadOnlyList<string>? command
         if (!continuing)
             arguments.AddRange(["--name", $"inbox-auto-{engagement.Id}"]);
         // Arguments after the configured command win over defaults a wrapper such as cop supplies, such as its --model.
+        if (options.Model != null)
+            arguments.AddRange(["--model", options.Model]);
+        if (options.ReasoningEffort != null)
+            arguments.AddRange(["--reasoning-effort", options.ReasoningEffort]);
         arguments.AddRange(
         [
-            "--model", options.Model,
-            "--reasoning-effort", options.ReasoningEffort,
             "--allow-all-tools", "--allow-all-paths", "--no-ask-user", "-s",
             "--usage-output-file", Path.Combine(directory, continuing
                 ? $"usage-resume-{((engagement.Auto?.Resumes ?? 0) + 1).ToString(CultureInfo.InvariantCulture)}.json"
@@ -158,14 +160,14 @@ internal sealed class HeadlessInboxWorkerLauncher(IReadOnlyList<string>? command
         "FIRST invoke the gh-inbox skill in worker mode. This is an unattended AUTO REVIEW engagement and no user is present. " +
         $"Read the envelope `{engagement.EnvelopePath}` and the handoff `{engagement.HandoffPath}`, then follow the handoff exactly: " +
         "any NETWORK RESTRICTIONS it has before any network access, report active with gh_inbox_report, read the conversation with " +
-        "gh_inbox_auto_context, review with the pr-review skill, and submit only through gh_inbox_submit_auto_review. " +
+        "gh_inbox_auto_context, follow the handoff's review workflow, and submit only through gh_inbox_submit_auto_review. " +
         "Never write to GitHub any other way. If you are blocked, report failed with the reason and stop.";
 
     internal static string ResumePrompt(InboxEngagement engagement) =>
         "Continue this unattended AUTO REVIEW from where you stopped. The inbox manager restarted and paused you; it is running " +
         $"again and no user is present. Re-read the handoff `{engagement.HandoffPath}` if you need it. Before touching your " +
-        "repository copy, re-claim it with the repo-finder skill's Claim-Repo using the same path and branch; if that fails, " +
-        "another session took it, so claim a free copy instead. If you had not reported active yet, report it now with the next " +
+        "repository copy, revalidate its ownership through your configured repository-access workflow; if another session " +
+        "owns it, use a free copy instead. If you had not reported active yet, report it now with the next " +
         "sequence. Call gh_inbox_auto_context again before submitting, because the conversation may have changed, then submit " +
         "only through gh_inbox_submit_auto_review. Never write to GitHub any other way.";
 }

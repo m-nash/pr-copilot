@@ -18,4 +18,8 @@ internal sealed record InboxWork
     public List<InboxTriagePacket> Triage { get; init; } = [];
     public List<InboxAttention> NewAttention { get; init; } = [];
     public List<InboxEngagementUpdate> Engagements { get; init; } = [];
+    /// <summary>Review channels due for the manager to read, since only Copilot sessions can reach Teams.</summary>
+    public List<InboxChannelCheck> ChannelChecks { get; init; } = [];
+    /// <summary>Teams calls for the manager to make exactly as given: 👀 on review requests the inbox took, then replies.</summary>
+    public List<InboxTeamsWrite> TeamsWrites { get; init; } = [];
 }

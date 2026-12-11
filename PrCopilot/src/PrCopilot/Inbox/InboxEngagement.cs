@@ -31,6 +31,9 @@ internal sealed record InboxEngagement
     public InboxEngagementMode Mode { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public InboxAutoReviewState? Auto { get; init; }
+    /// <summary>The rule that opened this interactive engagement without asking, such as a core review from a watched channel.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Origin { get; init; }
 
     // An unattended worker has nobody to resume it, so once it fails the manager owns the outcome.
     public bool IsUnfinished => Mode == InboxEngagementMode.Auto

@@ -22,11 +22,13 @@ internal sealed record InboxAutoReviewOptions
     public int WallClockMinutes { get; init; } = 60;
     public int AutomatedReviewWaitMinutes { get; init; } = 30;
     public int DiscoveryIntervalMinutes { get; init; } = 10;
-    public string Model { get; init; } = "claude-opus-5.5";
-    public string ReasoningEffort { get; init; } = "max";
-    public List<InboxAutoReviewRule> Rules { get; init; } = [];
-    public List<string> AutomatedReviewWorkflows { get; init; } =
-        ["Copilot code review", "Pull Request Re-Review", "Management Naming Review", "Azure .NET Provisioning SDK PR Review"];
+    public string? Model { get; init; }
+    public string? ReasoningEffort { get; init; }
+
+    // Legacy location for autoReview rules. At runtime this holds every rule whose action is autoReview,
+    // because InboxOptions.EffectiveAutoReview folds the top-level rules in.
+    public List<InboxRule> Rules { get; init; } = [];
+    public List<string> AutomatedReviewWorkflows { get; init; } = ["Copilot code review"];
     public List<string> AutomatedReviewers { get; init; } = ["copilot-pull-request-reviewer"];
 
     public void Validate()
@@ -46,28 +48,28 @@ internal sealed record InboxAutoReviewOptions
         ArgumentOutOfRangeException.ThrowIfNegative(AutomatedReviewWaitMinutes);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(AutomatedReviewWaitMinutes, 480);
         ArgumentOutOfRangeException.ThrowIfLessThan(DiscoveryIntervalMinutes, 1);
-        if (string.IsNullOrWhiteSpace(Model) || !Regex.IsMatch(Model, @"\A[A-Za-z0-9][A-Za-z0-9._-]*\z"))
+        if (Model != null && (string.IsNullOrWhiteSpace(Model) || !Regex.IsMatch(Model, @"\A[A-Za-z0-9][A-Za-z0-9._-]*\z")))
             throw new ArgumentException("autoReview.model must be a model ID.");
-        if (!Efforts.Contains(ReasoningEffort, StringComparer.Ordinal))
+        if (ReasoningEffort != null && !Efforts.Contains(ReasoningEffort, StringComparer.Ordinal))
             throw new ArgumentException($"autoReview.reasoningEffort must be one of {string.Join(", ", Efforts)}.");
         if (Rules is null || Rules.Any(rule => rule is null) || AutomatedReviewWorkflows is null || AutomatedReviewers is null ||
             AutomatedReviewWorkflows.Any(string.IsNullOrWhiteSpace) || AutomatedReviewers.Any(string.IsNullOrWhiteSpace))
             throw new ArgumentException("autoReview rules, automatedReviewWorkflows, and automatedReviewers must be lists of nonempty entries.");
         foreach (var rule in Rules)
+        {
             rule.Validate();
-        if (Rules.Select(rule => rule.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != Rules.Count)
-            throw new ArgumentException("autoReview rule names must be unique.");
-        if (Enabled && Rules.Count == 0)
-            throw new ArgumentException("autoReview.enabled requires at least one rule.");
+            if (rule.Action is not (null or InboxRule.AutoReviewAction))
+                throw new ArgumentException($"Rule '{rule.Name}' under autoReview.rules can only have action {InboxRule.AutoReviewAction}.");
+        }
     }
 
-    public InboxAutoReviewRule? Match(InboxEvidence evidence) =>
+    public InboxRule? Match(InboxEvidence evidence) =>
         Enabled && evidence.IsPullRequest && evidence.State == "open"
             ? Rules.FirstOrDefault(rule => rule.Matches(evidence.Repository, evidence.Author, evidence.Title))
             : null;
 
     public bool IsAutomatedReviewer(string login) =>
-        AutomatedReviewers.Any(reviewer => InboxAutoReviewRule.SameLogin(reviewer, login));
+        AutomatedReviewers.Any(reviewer => InboxRule.SameLogin(reviewer, login));
 
     public bool IsAutomatedWorkflow(string name) =>
         AutomatedReviewWorkflows.Any(workflow => string.Equals(workflow, name, StringComparison.OrdinalIgnoreCase));

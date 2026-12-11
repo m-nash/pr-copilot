@@ -10,5 +10,7 @@ internal sealed record InboxWaitResult
     public int NewAttention { get; init; }
     public int Engagements { get; init; }
     public bool PollFailing { get; init; }
+    public int ChannelChecks { get; init; }
+    public int TeamsWrites { get; init; }
     public string? Error { get; init; }
 }

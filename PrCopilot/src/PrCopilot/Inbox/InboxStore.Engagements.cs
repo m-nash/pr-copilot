@@ -34,7 +34,10 @@ internal sealed partial class InboxStore
                 ("$data", InboxJson.Serialize(job)));
             var updated = item with
             {
-                Version = checked(item.Version + 1), ActiveEngagementId = job.Id, State = InboxItemState.Launching
+                Version = checked(item.Version + 1),
+                ActiveEngagementId = job.Id,
+                State = InboxItemState.Launching,
+                EngagedGeneration = Math.Max(item.EngagedGeneration, job.SignalGeneration)
             };
             SaveItem(connection, transaction, updated, item.Version);
             Audit(connection, transaction, item.Id, "engagement_reserved", InboxJson.Serialize(new

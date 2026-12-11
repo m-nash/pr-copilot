@@ -64,6 +64,10 @@ internal static class InboxWaiter
             reasons.Add($"{result.Engagements} engagement update(s)");
         if (result.PollFailing)
             reasons.Add("GitHub polling keeps failing");
+        if (result.ChannelChecks > 0)
+            reasons.Add($"{result.ChannelChecks} review channel(s) to check");
+        if (result.TeamsWrites > 0)
+            reasons.Add($"{result.TeamsWrites} Teams update(s) to send");
         await output.WriteLineAsync(
             $"gh-inbox: {(reasons.Count > 0 ? string.Join(", ", reasons) : "the queue changed")}. Call gh_inbox_next_step.");
         return WorkReady;

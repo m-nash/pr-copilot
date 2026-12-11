@@ -41,9 +41,13 @@ internal sealed class InboxAutoReviewFixture : IAsyncDisposable
     public static InboxAutoReviewOptions Options() => new()
     {
         Enabled = true,
+        Model = "claude-opus-5.5",
+        ReasoningEffort = "max",
+        AutomatedReviewWorkflows =
+            ["Copilot code review", "Pull Request Re-Review", "Management Naming Review", "Azure .NET Provisioning SDK PR Review"],
         Rules =
         [
-            new InboxAutoReviewRule
+            new InboxRule
             {
                 Name = "autopr",
                 Authors = ["azure-sdk-automation"],
@@ -53,9 +57,11 @@ internal sealed class InboxAutoReviewFixture : IAsyncDisposable
         ]
     };
 
-    public void SetOptions(InboxAutoReviewOptions options)
+    public void SetOptions(InboxAutoReviewOptions options) => SetRawOptions(new { autoReview = options });
+
+    public void SetRawOptions(object options)
     {
-        File.WriteAllText(OptionsPath, InboxJson.Serialize(new { autoReview = options }));
+        File.WriteAllText(OptionsPath, InboxJson.Serialize(options));
         File.SetLastWriteTimeUtc(OptionsPath, new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes(++_stamp));
     }
 

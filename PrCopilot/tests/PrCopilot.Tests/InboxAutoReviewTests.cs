@@ -9,7 +9,7 @@ namespace PrCopilot.Tests;
 
 public class InboxAutoReviewTests
 {
-    private const string Footer = "\n\n---\n🤖 m-nash-copilot";
+    private const string Footer = "\n\n---\n🤖 reviewer-copilot";
 
     [Theory]
     [InlineData(Repository, "azure-sdk-automation", AutoTitle, true)]
@@ -25,8 +25,36 @@ public class InboxAutoReviewTests
     public void OptionsRequireAnAnchoredTitleARuleAndAKnownEffort()
     {
         Assert.Throws<ArgumentException>(() => (Options().Rules[0] with { TitlePattern = @"\[AutoPR " }).Validate());
-        Assert.Throws<ArgumentException>(() => new InboxAutoReviewOptions { Enabled = true }.Validate());
+        Assert.Throws<ArgumentException>(() => new InboxOptions { AutoReview = new() { Enabled = true } }.Validate());
         Assert.Throws<ArgumentException>(() => (Options() with { ReasoningEffort = "extreme" }).Validate());
+    }
+
+    [Fact]
+    public void TopLevelRulesNeedAKnownActionAndNamesUniqueAcrossBothLists()
+    {
+        var rule = Options().Rules[0];
+        new InboxOptions { Rules = [rule with { Action = InboxRule.AutoReviewAction }], AutoReview = Options() with { Rules = [] } }.Validate();
+        Assert.Throws<ArgumentException>(() => new InboxOptions { Rules = [rule] }.Validate());
+        Assert.Throws<ArgumentException>(() => new InboxOptions { Rules = [rule with { Action = "explode" }] }.Validate());
+        Assert.Throws<ArgumentException>(() =>
+            new InboxOptions { Rules = [rule with { Action = InboxRule.AutoReviewAction }], AutoReview = Options() }.Validate());
+    }
+
+    [Fact]
+    public async Task TopLevelAutoReviewRulesApplyLikeLegacyOnes()
+    {
+        await using var f = new InboxAutoReviewFixture();
+        f.SetRawOptions(new
+        {
+            rules = new[] { Options().Rules[0] with { Action = InboxRule.AutoReviewAction } },
+            autoReview = Options() with { Rules = [] }
+        });
+        var item = f.Track(AutoPr(42, signals: Request(42)));
+
+        await f.PollAsync();
+
+        Assert.Equal(f.AutoJob(item.Id).Id, Assert.Single(f.Workers.Starts).Id);
+        Assert.Equal("autopr", f.Store.GetItem(item.Id).Auto!.Rule);
     }
 
     [Fact]
@@ -49,6 +77,19 @@ public class InboxAutoReviewTests
         var work = await f.Coordinator.WaitForWorkAsync(null, CancellationToken.None, waitForChange: false);
         Assert.Empty(work.Triage);
         Assert.True(Assert.Single(work.Engagements).Auto);
+    }
+
+    [Fact]
+    public async Task UnconfiguredAzureReviewWorkflowsDoNotDelayAnotherUsersReview()
+    {
+        await using var f = new InboxAutoReviewFixture();
+        f.SetOptions(new InboxAutoReviewOptions { Enabled = true, Rules = Options().Rules });
+        f.AutoGitHub.Runs = [new("Management Naming Review", "in_progress", null, "https://github.com/runs/1")];
+        f.Track(AutoPr(42, signals: Request(42)));
+
+        await f.PollAsync();
+
+        Assert.Single(f.Workers.Starts);
     }
 
     [Fact]
@@ -449,6 +490,24 @@ public class InboxAutoReviewTests
             Assert.Throws<ArgumentException>(() => HeadlessInboxWorkerLauncher.CreateStartInfo(
                 InboxHandoffTests.Reserve(workspace) with { Mode = engagement.Mode, Auto = engagement.Auto }, Options(), ["cop"], plugin, _ => true));
         }
+    }
+
+    [Fact]
+    public void HeadlessWorkerUsesCliDefaultsWhenModelAndEffortAreNotConfigured()
+    {
+        using var workspace = new InboxTestWorkspace();
+        var engagement = InboxHandoffTests.Reserve(workspace, sessionsName: "sessions") with
+        {
+            Mode = InboxEngagementMode.Auto,
+            Auto = new InboxAutoReviewState { Rule = "autopr", Post = true, Initial = true, HeadSha = InboxAutoReviewGitHubFake.Head, Attempt = 1 }
+        };
+        var options = new InboxAutoReviewOptions();
+        options.Validate();
+
+        var start = HeadlessInboxWorkerLauncher.CreateStartInfo(engagement, options, ["copilot"], null, _ => false);
+
+        Assert.DoesNotContain("--model", start.ArgumentList);
+        Assert.DoesNotContain("--reasoning-effort", start.ArgumentList);
     }
 
     [Fact]
@@ -855,7 +914,7 @@ public class InboxAutoReviewTests
         Assert.DoesNotContain("--name", arguments);
         Assert.Equal("max", arguments[arguments.IndexOf("--reasoning-effort") + 1]);
         var prompt = arguments[arguments.IndexOf("-p") + 1];
-        Assert.Contains("Claim-Repo", prompt);
+        Assert.Contains("configured repository-access workflow", prompt);
         Assert.Contains("gh_inbox_auto_context", prompt);
     }
 

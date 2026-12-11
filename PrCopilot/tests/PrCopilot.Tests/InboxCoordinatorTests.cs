@@ -442,6 +442,49 @@ public class InboxCoordinatorTests
     }
 
     [Fact]
+    public void TriageRepliesCarryTheProfilesTriageRulesWhenTheyFit()
+    {
+        using var workspace = new InboxTestWorkspace();
+        var work = new InboxWork
+        {
+            Revision = "r1",
+            IsRunning = true,
+            Counts = new InboxWorkCounts(1, 0, 0, 0, 0, 0),
+            Triage =
+            [
+                new InboxTriagePacket
+                {
+                    Id = "i1",
+                    Version = 1,
+                    Repository = "owner/repo",
+                    Number = 1,
+                    IsPullRequest = true,
+                    Title = "Title",
+                    Url = "https://github.com/owner/repo/pull/1",
+                    Author = "alice",
+                    SubjectState = "open",
+                    Body = "",
+                    WatchAllowed = true,
+                    PersonalSignalExceptionRequired = false
+                }
+            ]
+        };
+        System.Text.Json.Nodes.JsonNode Reply() => System.Text.Json.Nodes.JsonNode.Parse(InboxJson.SerializeForModel(
+            PrCopilot.Tools.InboxFlowTools.NextStepReply(work, null, longPoll: false, workspace.DirectoryPath, "PrCopilot.exe")))!;
+        var path = Path.Combine(workspace.DirectoryPath, InboxRuleFile.TriageRulesFileName);
+
+        Assert.Null((string?)Reply()["triageRules"]);
+        File.WriteAllText(path, "Docs-only pull requests are low priority.\n");
+        var reply = Reply();
+        Assert.Equal("Docs-only pull requests are low priority.", (string?)reply["triageRules"]);
+        Assert.Contains("Apply triageRules", (string?)reply["instructions"]);
+        File.WriteAllText(path, new string('x', 17 * 1024));
+        reply = Reply();
+        Assert.Null((string?)reply["triageRules"]);
+        Assert.Contains("was not applied", (string?)reply["instructions"]);
+    }
+
+    [Fact]
     public async Task RefreshOnlyRevisitsOpenItemsStillInTheQueue()
     {
         await using var f = new InboxCoordinatorFixture();

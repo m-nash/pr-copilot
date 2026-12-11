@@ -66,7 +66,7 @@ internal static class InboxAutoReviewData
         };
     }
 
-    internal sealed record ChangedFile(string Path, string Status, string? Patch);
+    internal sealed record ChangedFile(string Path, string Status, string? Patch, string? Sha = null, string? PreviousPath = null);
 
     internal sealed record ReviewComment(string Path, int Line, int? StartLine, string Body);
 

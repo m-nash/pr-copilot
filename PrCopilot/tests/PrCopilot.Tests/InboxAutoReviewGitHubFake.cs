@@ -32,6 +32,11 @@ internal sealed class InboxAutoReviewGitHubFake : IInboxAutoReviewGitHub
     public Func<InboxAutoReviewData.Conversation> Conversation { get; set; } = () => InboxAutoReviewData.Conversation.Create(
         [CopilotComment("c1", "Consider a null check here.")], []);
     public List<InboxAutoReviewData.ChangedFile> Files { get; set; } = [new("src/A.cs", "modified", Patch)];
+    /// <summary>Per-pull-request files for rule checks; pull requests not listed get <see cref="Files"/>.</summary>
+    public Dictionary<(string Repository, int Number), List<InboxAutoReviewData.ChangedFile>> FilesByPull { get; } = [];
+    public Dictionary<string, string> DefaultHeads { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<(string Repository, string Commit, string Path), string> Blobs { get; } = [];
+    public int FileReads { get; private set; }
     public List<InboxAutoReviewData.ReviewPost> Posts { get; } = [];
     public Exception? PostFailure { get; set; }
     public InboxAutoReviewData.PostedReview? Existing { get; set; }
@@ -67,7 +72,20 @@ internal sealed class InboxAutoReviewGitHubFake : IInboxAutoReviewGitHub
         CancellationToken cancellationToken) => Task.FromResult(Conversation());
 
     public Task<IReadOnlyList<InboxAutoReviewData.ChangedFile>> GetFilesAsync(InboxAccount account, string repository, int number,
-        CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<InboxAutoReviewData.ChangedFile>>(Files);
+        CancellationToken cancellationToken)
+    {
+        FileReads++;
+        return Task.FromResult<IReadOnlyList<InboxAutoReviewData.ChangedFile>>(
+            FilesByPull.TryGetValue((repository, number), out var files) ? files : Files);
+    }
+
+    public Task<string> GetDefaultBranchHeadAsync(InboxAccount account, string repository, CancellationToken cancellationToken) =>
+        Task.FromResult(DefaultHeads[repository]);
+
+    public Task<IReadOnlyDictionary<string, string?>> GetBlobShasAsync(InboxAccount account, string repository, string commit,
+        IReadOnlyCollection<string> paths, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyDictionary<string, string?>>(paths.ToDictionary(path => path,
+            path => Blobs.TryGetValue((repository, commit, path), out var sha) ? sha : null, StringComparer.Ordinal));
 
     public Task<InboxAutoReviewData.PostedReview> PostReviewAsync(InboxAccount account, string repository, int number,
         InboxAutoReviewData.ReviewPost review, CancellationToken cancellationToken)

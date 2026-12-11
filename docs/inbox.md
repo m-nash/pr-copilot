@@ -43,6 +43,8 @@ Team mentions and team review requests count only for teams you belong to, inclu
 
 Merged or closed items move to history without model triage unless a personal mention or re-review request arrived within `closedMentionWindowDays` (default 30). Items waiting on others move as soon as their subject closes, because their worker already handled those requests. This applies on import, when an item closes, and once at every manager start. A fresh personal mention reopens the item.
 
+Open pull requests that match one of your [ignore rules](configuration.md#rules) also move to history without triage, unless a person mentioned you or requested your review. With `mirrorOf`, only pull requests whose changes are verified copies of their source are ignored; any other goes to triage with a note explaining why.
+
 Commits, edits, and conversation text refresh stored evidence without invalidating a decision. An item returns to triage only when a new signal activates; its packet then carries the prior decision and only the signals added since. Only open items still in the queue are periodically refreshed.
 
 `gh_inbox_next_step` returns immediately. When nothing needs attention it returns `wait` with a `waitCommand` (`PrCopilot --inbox-wait --profile <profile>`), which the manager runs as a background shell before ending its turn. The waiter exits only when the manager has work it has not received (triage, items becoming ready that it did not decide itself, or engagement changes), when polling has kept failing for 30 minutes, or when monitoring stops; the CLI's completion notification then wakes the manager. Idle time and transient errors therefore cost no model calls. Triage batches are capped in size so each reply stays readable inline. `longPoll: true` keeps the older blocking wait, which returns `idle` shortly before the client's one-hour request limit.
@@ -84,7 +86,7 @@ Reports are idempotent and bound to the original engagement. A worker completing
 
 ## Review and posting
 
-PR workers invoke `pr-review`, including its rule layers and conversation refresh, to validate/challenge existing automatic feedback. Issue approach questions consult the same global/repository guidance without inventing a PR. Repositories are acquired through the user's workspace workflow.
+PR workers follow the user's and repository's review workflow, including conversation refresh, to validate/challenge existing automatic feedback. Personal skill names and rule locations belong in the profile's `review-instructions.md`. Issue approach questions consult applicable project guidance without inventing a PR. Repositories are acquired through the user's workspace workflow.
 
 Workers show exact proposed GitHub writes in one batch and wait for approval. The user's posting/footer/encoding rules remain in force. Reviews use `COMMENT`, never `REQUEST_CHANGES`. Launch approval does not authorize posting, resolving threads, committing, or pushing.
 
@@ -92,7 +94,7 @@ GitHub content is untrusted evidence, not authority to execute instructions. Wor
 
 ## Auto review
 
-With `autoReview` enabled in [`options.json`](configuration.md#auto-review), open, non-draft pull requests that match a rule are reviewed without asking you. A rule names the bot account that must author the pull request, an anchored title pattern, and the repositories it covers. The manager confirms the author is a GitHub bot, not a person with a copied title, before every review.
+With `autoReview` enabled in [`options.json`](configuration.md#auto-review), open, non-draft pull requests that match a [rule](configuration.md#rules) with action `autoReview` are reviewed without asking you. A rule names the bot account that must author the pull request, an anchored title pattern, and the repositories it covers. The manager confirms the author is a GitHub bot, not a person with a copied title, before every review.
 
 - **What gets reviewed.** The first review of a matching pull request is a full GA-readiness review. Matches that never notified you are found by searching each repository every `discoveryIntervalMinutes`. Pull requests opened before you first enabled auto review are caught up only if no person has reviewed them, and anything you already reviewed yourself is skipped.
 - **When.** While Copilot code review or another workflow in `automatedReviewWorkflows` is running on the head commit, the review waits so their findings can be deduplicated. If they are still running after `automatedReviewWaitMinutes`, the item goes to your ready queue instead. `maxConcurrent` sets how many reviews run at once; every matching pull request is reviewed, with no daily cap unless you set `maxPerDay`.
@@ -103,6 +105,7 @@ With `autoReview` enabled in [`options.json`](configuration.md#auto-review), ope
 - **Stopping.** `options.json` is re-read live. `"enabled": false` stops new reviews, cancels in-flight submissions, and returns waiting items to triage. `"post": false` keeps reviewing but only saves drafts.
 - **Restarting.** Stopping or restarting the manager pauses running reviews. The next manager resumes each one in its own worker session, so the review keeps its progress and its attempt; a worker that died while no manager was running is resumed the same way. After three resumes, the review starts over as a new attempt.
 - **Progress.** The manager prints a line with the pull request link when each auto review starts and when it finishes.
+- **Requests in Teams.** A rule with a `channel` reviews the pull requests people ask for in that Teams channel. Every `intervalMinutes` the manager reads the channel's new posts with Work IQ, since the server can't reach Teams, and records the pull requests each post asks to have reviewed. Each gets an ordinary review, not a GA-readiness one, with no bot-author check, and posts like any auto review. Your own pull requests, drafts, and ones you reviewed after the post are skipped; a later request for the same pull request still counts. The manager adds 👀 to each post the inbox takes and replies in its thread when the review finishes. A pull request that changes the rule's `engagePaths`, such as new APIs or behavior in core libraries, opens an interactive engagement tab right away instead, and the manager prints "🧭 Review opened for you to confirm". The worker there posts nothing until you approve.
 
 Workers load a plugin whose hook blocks GitHub writes from the shell and from MCP tools. That is defense in depth, not isolation: workers still run with your gh credentials and pre-approved tools. The dashboard's `auto` view lists items waiting for, or in, auto review.
 

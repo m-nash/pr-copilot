@@ -8,6 +8,7 @@ namespace PrCopilot.Tests;
 [Collection("GitHub CLI")]
 public class GitHubCliExecutorTests : IDisposable
 {
+    private static readonly GitHubRepo Repository = new(GitHubRepo.DefaultHost, "owner", "repo");
     private readonly FakeGitHubCliFixture _gh = new();
 
     [Fact]
@@ -20,7 +21,7 @@ public class GitHubCliExecutorTests : IDisposable
             ]
             """);
 
-        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync("owner", "repo", 42, "src/target.cs");
+        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync(Repository, 42, "src/target.cs");
 
         Assert.True(success, output);
         Assert.Equal("@@ -1 +1 @@\n-old\n+new", output);
@@ -42,7 +43,7 @@ public class GitHubCliExecutorTests : IDisposable
             }
         }));
 
-        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync("owner", "repo", 42, filePath);
+        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync(Repository, 42, filePath);
 
         Assert.True(success, output);
         Assert.Equal("correct file", output);
@@ -55,7 +56,7 @@ public class GitHubCliExecutorTests : IDisposable
     {
         _gh.Respond("""[[{"filename":"src/new.cs","previous_filename":"src/old.cs","patch":"renamed change"}]]""");
 
-        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync("owner", "repo", 42, filePath);
+        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync(Repository, 42, filePath);
 
         Assert.True(success, output);
         Assert.Equal("renamed change", output);
@@ -71,7 +72,7 @@ public class GitHubCliExecutorTests : IDisposable
             ]]
             """);
 
-        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync("owner", "repo", 42, "src/target.cs");
+        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync(Repository, 42, "src/target.cs");
 
         Assert.True(success, output);
         Assert.Equal("current file", output);
@@ -83,7 +84,7 @@ public class GitHubCliExecutorTests : IDisposable
         var patch = new string('x', 6000);
         _gh.Respond(JsonSerializer.Serialize(new[] { new[] { new { filename = "src/target.cs", patch } } }));
 
-        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync("owner", "repo", 42, "src/target.cs");
+        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync(Repository, 42, "src/target.cs");
 
         Assert.True(success, output);
         Assert.Equal(patch[..5000] + "\n... [truncated]", output);
@@ -98,7 +99,7 @@ public class GitHubCliExecutorTests : IDisposable
     {
         _gh.Respond(response);
 
-        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync("owner", "repo", 42, "src/target.cs");
+        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync(Repository, 42, "src/target.cs");
 
         Assert.False(success);
         Assert.Contains("src/target.cs", output);
@@ -114,7 +115,7 @@ public class GitHubCliExecutorTests : IDisposable
     {
         _gh.Respond(response);
 
-        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync("owner", "repo", 42, "src/target.cs");
+        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync(Repository, 42, "src/target.cs");
 
         Assert.False(success);
         Assert.Contains("parse", output, StringComparison.OrdinalIgnoreCase);
@@ -125,7 +126,7 @@ public class GitHubCliExecutorTests : IDisposable
     {
         _gh.Respond("fixture API failure", exitCode: 1);
 
-        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync("owner", "repo", 42, "src/target.cs");
+        var (success, output) = await GitHubCliExecutor.FetchPrFileDiffAsync(Repository, 42, "src/target.cs");
 
         Assert.False(success);
         Assert.Equal("fixture API failure", output);

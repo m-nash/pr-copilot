@@ -10,5 +10,7 @@ internal enum InboxSignalKind
     ReReviewRequest,
     FollowUp,
     Uncertain,
-    AutoReview
+    AutoReview,
+    /// <summary>Someone asked for a review in a Teams channel a rule watches; synthetic, so evidence refreshes never deactivate it.</summary>
+    ChannelRequest
 }

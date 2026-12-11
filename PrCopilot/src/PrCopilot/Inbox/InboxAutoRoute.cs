@@ -2,4 +2,4 @@
 
 namespace PrCopilot.Inbox;
 
-internal sealed record InboxAutoRoute(InboxAutoReviewRule Rule, InboxItemState State, bool Initial);
+internal sealed record InboxAutoRoute(InboxRule Rule, InboxItemState State, bool Initial);

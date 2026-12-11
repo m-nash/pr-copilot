@@ -20,6 +20,15 @@ internal interface IInboxStore : IDisposable
     InboxEngagement ApplyReport(InboxWorkerReport report, DateTimeOffset now);
     InboxItem ClaimAutoReview(string itemId, long expectedVersion, string rule, InboxItemState state, DateTimeOffset now);
     InboxItem ReleaseAutoReview(string itemId, long expectedVersion, string reason, DateTimeOffset now);
+    InboxItem IgnoreByRule(string itemId, long expectedVersion, string rule, string note, DateTimeOffset now);
+    InboxItem RecordRuleCheck(string itemId, long expectedVersion, InboxRuleCheck check, DateTimeOffset now);
+    IReadOnlyDictionary<string, DateTimeOffset> ChannelChecks();
+    IReadOnlyDictionary<string, DateTimeOffset> ChannelCoverage();
+    void RecordChannelCheck(string rule, DateTimeOffset at, DateTimeOffset? coveredThrough);
+    InboxItem DeclineChannelRequest(string itemId, long expectedVersion, string rule, string reason, DateTimeOffset now);
+    IReadOnlyDictionary<string, InboxTeamsWriteState> TeamsWrites();
+    void IssueTeamsWrites(IReadOnlyDictionary<string, InboxTeamsWriteState> issued, DateTimeOffset now);
+    InboxTeamsWriteState? RecordTeamsWrite(string id, bool ok, string? error, DateTimeOffset now);
     InboxItem ReleaseAutoClarify(string itemId, long expectedVersion, string? instructions, DateTimeOffset now);
     InboxItem ClarifyAutoReview(string itemId, long expectedVersion, string replies, DateTimeOffset now);
     InboxItem SkipAutoReview(string itemId, long expectedVersion, string reason, DateTimeOffset now);

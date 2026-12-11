@@ -23,6 +23,11 @@ internal sealed record InboxItem
     public string? Note { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public InboxItemAuto? Auto { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public InboxRuleCheck? RuleCheck { get; init; }
+    /// <summary>The newest signal generation an engagement has taken, whether or not it acknowledged it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public long EngagedGeneration { get; init; }
 
     public bool IsSnoozed(DateTimeOffset now) => SnoozedUntil > now;
 

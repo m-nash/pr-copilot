@@ -537,12 +537,12 @@ public class MonitorFlowToolsTests : IDisposable
     {
         ServePrStatus("owner", checkRuns: checkRunsBefore, statuses: statusesBefore);
         var state = new MonitorState { Owner = "owner", Repo = "repo", PrNumber = 42, PrAuthor = "fixture-author", CurrentUser = "fixture-author" };
-        state.ApplyStatus(await PrStatusFetcher.FetchStatusAsync("owner", "repo", 42, state.PrAuthor, state.CurrentUser));
+        state.ApplyStatus(await PrStatusFetcher.FetchStatusAsync(state.Repository, 42, state.PrAuthor, state.CurrentUser));
         state.CurrentState = MonitorStateId.AwaitingUser;
         state.CiFailureFlow = CiFailureFlowState.InvestigationResults;
         ServePrStatus("owner", checkRuns: checkRunsAfter, statuses: statusesAfter);
 
-        var status = await PrStatusFetcher.FetchStatusAsync("owner", "repo", 42, state.PrAuthor, state.CurrentUser);
+        var status = await PrStatusFetcher.FetchStatusAsync(state.Repository, 42, state.PrAuthor, state.CurrentUser);
 
         Assert.False(MonitorTransitions.IsPendingPromptCurrent(state, status));
     }
@@ -1434,6 +1434,59 @@ public class MonitorFlowToolsTests : IDisposable
         Assert.Empty(_gh.ReadRequests());
     }
 
+    [Theory]
+    [InlineData("msft.ghe.com --hostname evil.ghe.com", "owner", "repo")]
+    [InlineData("https://msft.ghe.com", "owner", "repo")]
+    [InlineData(null, "owner --hostname evil.ghe.com", "repo")]
+    [InlineData(null, "owner", "repo --hostname evil.ghe.com")]
+    public async Task PrMonitorStart_InvalidRepository_ReturnsErrorWithoutRunningGh(string? host, string owner, string repo)
+    {
+        using var response = JsonDocument.Parse(await new MonitorFlowTools().PrMonitorStart(owner, repo, 42, "", host: host));
+
+        Assert.Equal("error", response.RootElement.GetProperty("action").GetString());
+        Assert.Empty(_gh.ReadRequests());
+    }
+
+    [Fact]
+    public async Task PrMonitorStart_EnterpriseHost_KeepsMonitorAndCredentialsOnThatHost()
+    {
+        foreach (var name in GitHubCli.TokenVariables)
+            _gh.SetEnvironmentVariable(name, "fixture-token");
+        _gh.CompleteStartupSuccessfully();
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        _gh.RespondToPages($"repos/{owner}/repo/pulls/42",
+            $$"""{"title":"Enterprise PR","body":"","sha":"fixture-sha","head_branch":"fixture","base_branch":"","url":"https://msft.ghe.com/{{owner}}/repo/pull/42","author":"fixture-author","mergeable":true,"mergeable_state":"clean","state":"open","merged":false}""");
+        var state = new MonitorState { Host = "msft.ghe.com", Owner = owner, Repo = "repo", PrNumber = 42, SessionFolder = _gh.DirectoryPath };
+        File.WriteAllText(state.LogFile + ".viewer.pid",
+            Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var monitorId = $"pr-msft.ghe.com+{owner}+repo-42";
+        try
+        {
+            using var response = JsonDocument.Parse(
+                await new MonitorFlowTools().PrMonitorStart(owner, "repo", 42, _gh.DirectoryPath, host: "MSFT.ghe.com"));
+
+            Assert.Equal(monitorId, response.RootElement.GetProperty("monitor_id").GetString());
+            Assert.Equal("msft.ghe.com", GetSessions()[monitorId].State.Host);
+            var environments = _gh.ReadEnvironments();
+            Assert.NotEmpty(environments);
+            Assert.All(environments, environment =>
+            {
+                Assert.Equal("msft.ghe.com", environment.Host);
+                Assert.Empty(environment.Tokens);
+            });
+            Assert.DoesNotContain("fixture-token", File.ReadAllText(state.LogFile));
+            Assert.DoesNotContain("fixture-token", File.ReadAllText(state.DebugLogFile));
+        }
+        finally
+        {
+            if (GetSessions().TryRemove(monitorId, out var session))
+            {
+                session.StopPermanently();
+                session.Dispose();
+            }
+        }
+    }
+
     [Fact]
     public async Task PrMonitorNextStep_AutoResults_PostsOnlyVerifiedClaims()
     {
@@ -1505,6 +1558,31 @@ public class MonitorFlowToolsTests : IDisposable
         Assert.All(state.PendingAutoResults, r => Assert.Equal(AutoCommentResult.NeedsUser, r.Decision));
         Assert.Contains("not on the PR branch", state.PendingAutoResults[0].Reason);
         Assert.Contains($"{owner}/repo#7 could not be found", state.PendingAutoResults[1].Reason);
+        Assert.DoesNotContain(_gh.ReadRequests(), r => r.Length > 1 && r[1].EndsWith("/replies", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AutoResultsApplier_FollowUpIssueOnAnotherHost_GoesToUserWithoutReply()
+    {
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        _gh.RespondToPages($"repos/{owner}/repo/issues/7", """{"number":7}""");
+        var state = CreateAutoCommentState(owner, "follow-up");
+        state.Host = "msft.ghe.com";
+        state.PrUrl = $"https://msft.ghe.com/{owner}/repo/pull/42";
+        MonitorTransitions.BuildTerminalAction(state, TerminalStateType.NewComment);
+        MonitorTransitions.ProcessEvent(state, "comments_processed", null, JsonSerializer.Serialize(new
+        {
+            results = new object[]
+            {
+                new { comment_id = "follow-up", decision = "follow_up", reply_text = "Tracked separately", evidence = "The PR description limits it to renames", issue_url = $"https://github.com/{owner}/repo/issues/7" }
+            }
+        }));
+
+        await AutoResultsApplier.ApplyAsync(state, TimeSpan.Zero);
+
+        var result = Assert.Single(state.PendingAutoResults);
+        Assert.Equal(AutoCommentResult.NeedsUser, result.Decision);
+        Assert.Contains("is on github.com", result.Reason);
         Assert.DoesNotContain(_gh.ReadRequests(), r => r.Length > 1 && r[1].EndsWith("/replies", StringComparison.Ordinal));
     }
 

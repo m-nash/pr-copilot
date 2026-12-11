@@ -45,6 +45,13 @@ internal sealed class InboxAutoReviewGitHub : IInboxAutoReviewGitHub
         }
         """;
 
+    private const string DefaultBranchQuery = """
+        query RuleDefaultBranch($owner: String!, $name: String!) {
+          viewer { login }
+          repository(owner: $owner, name: $name) { defaultBranchRef { target { oid } } }
+        }
+        """;
+
     private const string ReviewsQuery = """
         query AutoReviewReviews($owner: String!, $name: String!, $number: Int!, $after: String) {
           viewer { login }
@@ -141,7 +148,7 @@ internal sealed class InboxAutoReviewGitHub : IInboxAutoReviewGitHub
         string repository, string author, CancellationToken cancellationToken)
     {
         InboxGitHubEndpoint.RepositoryParts(repository);
-        var query = Uri.EscapeDataString($"repo:{repository} is:pr is:open author:app/{InboxAutoReviewRule.Normalize(author)}");
+        var query = Uri.EscapeDataString($"repo:{repository} is:pr is:open author:app/{InboxRule.Normalize(author)}");
         List<InboxAutoReviewData.SearchHit> hits = [];
         // The search API returns at most 1000 results, ten pages of 100.
         for (var page = 1; page <= 10; page++)
@@ -212,8 +219,47 @@ internal sealed class InboxAutoReviewGitHub : IInboxAutoReviewGitHub
         InboxGitHubEndpoint.RepositoryParts(repository);
         return (await RestPagesAsync(account.Host, $"/repos/{repository}/pulls/{Number(number)}/files?per_page=100", cancellationToken))
             .Select(file => new InboxAutoReviewData.ChangedFile(Str(file, "filename") ?? throw Incomplete("filename"),
-                Str(file, "status") ?? "", Str(file, "patch")))
+                Str(file, "status") ?? "", Str(file, "patch"), Str(file, "sha"), Str(file, "previous_filename")))
             .ToList();
+    }
+
+    public async Task<string> GetDefaultBranchHeadAsync(InboxAccount account, string repository, CancellationToken cancellationToken)
+    {
+        var parts = InboxGitHubEndpoint.RepositoryParts(repository);
+        var data = await GraphBodyAsync(account, JsonSerializer.Serialize(new
+        {
+            query = DefaultBranchQuery,
+            variables = new { owner = parts[0], name = parts[1] }
+        }), cancellationToken);
+        var oid = Str(Get(Get(Get(data, "repository"), "defaultBranchRef"), "target"), "oid");
+        return oid != null && Sha.IsMatch(oid) ? oid : throw Incomplete("defaultBranchRef");
+    }
+
+    public async Task<IReadOnlyDictionary<string, string?>> GetBlobShasAsync(InboxAccount account, string repository, string commit,
+        IReadOnlyCollection<string> paths, CancellationToken cancellationToken)
+    {
+        var parts = InboxGitHubEndpoint.RepositoryParts(repository);
+        if (!Sha.IsMatch(commit))
+            throw new ArgumentException("A full commit SHA is required.", nameof(commit));
+        Dictionary<string, string?> blobs = new(StringComparer.Ordinal);
+        foreach (var chunk in paths.Distinct(StringComparer.Ordinal).Chunk(50))
+        {
+            var declarations = string.Concat(chunk.Select((_, i) => $", $p{i}: String!"));
+            var aliases = string.Concat(chunk.Select((_, i) => $" f{i}: object(expression: $p{i}) {{ ... on Blob {{ oid }} }}"));
+            Dictionary<string, string> variables = new() { ["owner"] = parts[0], ["name"] = parts[1] };
+            for (var i = 0; i < chunk.Length; i++)
+                variables[$"p{i}"] = $"{commit}:{chunk[i]}";
+            var data = await GraphBodyAsync(account, JsonSerializer.Serialize(new
+            {
+                query = $"query RuleBlobs($owner: String!, $name: String!{declarations}) {{ viewer {{ login }} " +
+                    $"repository(owner: $owner, name: $name) {{{aliases} }} }}",
+                variables
+            }), cancellationToken);
+            var found = Get(data, "repository");
+            for (var i = 0; i < chunk.Length; i++)
+                blobs[chunk[i]] = Str(Get(found, $"f{i}"), "oid");
+        }
+        return blobs;
     }
 
     public async Task<InboxAutoReviewData.PostedReview> PostReviewAsync(InboxAccount account, string repository, int number,
@@ -277,6 +323,11 @@ internal sealed class InboxAutoReviewGitHub : IInboxAutoReviewGitHub
         var body = paged
             ? JsonSerializer.Serialize(new { query, variables = new { owner = parts[0], name = parts[1], number, after } })
             : JsonSerializer.Serialize(new { query, variables = new { owner = parts[0], name = parts[1], number } });
+        return await GraphBodyAsync(account, body, cancellationToken);
+    }
+
+    private async Task<JsonElement> GraphBodyAsync(InboxAccount account, string body, CancellationToken cancellationToken)
+    {
         var response = await SendAsync(account.Host, "POST", "graphql", body, cancellationToken);
         using var document = Parse(response);
         var root = document.RootElement;

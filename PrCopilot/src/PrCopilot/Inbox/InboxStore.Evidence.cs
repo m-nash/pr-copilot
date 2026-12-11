@@ -28,6 +28,8 @@ internal sealed partial class InboxStore
             var stale = replayedRevision || (previous != null && evidence.UpdatedAt < previous.Evidence.UpdatedAt);
             var generation = previous?.Generation ?? 0;
             var freshPersonal = false;
+            // A new request in a watched channel is someone asking again, so like a personal mention it reopens a closed item.
+            var freshRequest = false;
             var incoming = evidence.Signals.Select(s => s.Key).ToHashSet(StringComparer.Ordinal);
             var newRevisions = evidence.Signals.Where(s => !signals.ContainsKey(s.Key)).Select(s => s.Id)
                 .ToHashSet(StringComparer.Ordinal);
@@ -55,6 +57,7 @@ internal sealed partial class InboxStore
                         var activated = signal with { Generation = checked(++generation) };
                         signals[signal.Key] = activated;
                         freshPersonal |= IsPersonal(activated);
+                        freshRequest |= activated.Kind == InboxSignalKind.ChannelRequest;
                     }
                     continue;
                 }
@@ -63,6 +66,7 @@ internal sealed partial class InboxStore
                 var added = signal with { IsActive = active, Generation = active ? checked(++generation) : 0 };
                 signals.Add(added.Key, added);
                 freshPersonal |= active && IsPersonal(added);
+                freshRequest |= active && added.Kind == InboxSignalKind.ChannelRequest;
             }
 
             var currentEvidence = stale ? previous!.Evidence : evidence;
@@ -95,7 +99,7 @@ internal sealed partial class InboxStore
             {
                 if (item.State is InboxItemState.Done or InboxItemState.Dismissed)
                 {
-                    if (freshPersonal)
+                    if (freshPersonal || freshRequest)
                         item = item with { State = InboxItemState.NeedsTriage };
                 }
                 else if (item.State != InboxItemState.WaitingExternal || newlyActive)

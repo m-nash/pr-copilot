@@ -41,7 +41,8 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
 
     private sealed record WorkState(string Revision, List<InboxItem> Ready, List<InboxItem> Candidates,
         List<InboxItem> NewAttention, List<InboxEngagement> Updates, Dictionary<string, string> JobStates,
-        InboxPollState Poll, bool NewError, DateTimeOffset? PollFailingSince, bool NewPollFailure, InboxWorkCounts Counts);
+        InboxPollState Poll, bool NewError, DateTimeOffset? PollFailingSince, bool NewPollFailure, InboxWorkCounts Counts,
+        List<InboxChannelCheck> ChannelChecks, List<InboxTeamsWrite> TeamsWrites);
 
     public InboxCoordinator(IInboxStore store, IInboxGitHubClient github, IInboxWorkerLauncher launcher,
         string managerSessionFolder, InboxOptions? options = null, TimeProvider? clock = null,
@@ -57,7 +58,7 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
         _clock = clock ?? TimeProvider.System;
         _autoGitHub = autoGitHub;
         _autoLauncher = autoLauncher;
-        _autoSettings = autoSettings ?? new InboxAutoReviewSettings(_options.AutoReview);
+        _autoSettings = autoSettings ?? new InboxAutoReviewSettings(_options.EffectiveAutoReview(), rules: _options.Rules);
     }
 
     public string ManagerSessionFolder { get; }
@@ -172,7 +173,7 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
     }
 
     public async Task<InboxEngagement> EngageAsync(string itemId, long expectedVersion, bool userApproved,
-        string? instructions, CancellationToken cancellationToken)
+        string? instructions, CancellationToken cancellationToken, string? origin = null)
     {
         if (!userApproved)
             throw new InvalidOperationException("Explicit approval is required to open an engagement tab.");
@@ -181,7 +182,10 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
         {
             var item = _store.GetItem(itemId);
             var reservation = InboxHandoffFiles.CreateReservation(ProfileDirectory, ManagerSessionFolder,
-                item, _clock.GetUtcNow(), instructions);
+                item, _clock.GetUtcNow(), instructions) with
+            {
+                Origin = origin
+            };
             var engagement = _store.ReserveEngagement(reservation, expectedVersion, userApproved, _clock.GetUtcNow());
             if (engagement.Id != reservation.Id)
                 return engagement;
@@ -270,12 +274,13 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
         {
             var state = Evaluate(baseline);
             var actionable = baseline == null || state.Candidates.Count > 0 || state.NewAttention.Count > 0 ||
-                state.Updates.Count > 0 || state.NewError;
+                state.Updates.Count > 0 || state.NewError || state.ChannelChecks.Count > 0 || state.TeamsWrites.Count > 0;
             if (!IsRunning || !waitForChange || (state.Revision != afterRevision && actionable))
             {
                 Remember(state.Revision, new WorkBaseline(state.Ready.Select(i => i.Id).ToHashSet(StringComparer.Ordinal),
                     state.JobStates, state.Poll.Error, state.PollFailingSince));
                 _deliveredRevision = state.Revision;
+                HandOutChannelChecks(state.ChannelChecks);
                 return new InboxWork
                 {
                     Revision = state.Revision,
@@ -290,7 +295,9 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
                     NewAttention = state.NewAttention.Take(10).Select(i => new InboxAttention(i.Id, i.Evidence.Repository,
                         i.Evidence.Number, i.Evidence.Title, i.Evidence.Url, Clip(i.Decision?.Summary, 240), i.Decision?.Urgent == true,
                         InboxPriority.Tier(i), InboxPriority.WaitingSince(i))).ToList(),
-                    Engagements = state.Updates.Select(EngagementUpdate).ToList()
+                    Engagements = state.Updates.Select(EngagementUpdate).ToList(),
+                    ChannelChecks = state.ChannelChecks,
+                    TeamsWrites = IssueTeamsWrites(state.TeamsWrites)
                 };
             }
             try
@@ -328,8 +335,8 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
             var delivered = _deliveredRevision;
             var baseline = IncludeSelfDecided(Baseline(delivered), consume: false);
             var state = Evaluate(baseline);
-            var undelivered = state.Revision != delivered &&
-                (state.NewAttention.Count > 0 || state.Updates.Count > 0 || state.NewPollFailure);
+            var undelivered = state.Revision != delivered && (state.NewAttention.Count > 0 || state.Updates.Count > 0 ||
+                state.NewPollFailure || state.ChannelChecks.Count > 0 || state.TeamsWrites.Count > 0);
             if (!IsRunning || baseline == null || state.Candidates.Count > 0 || undelivered)
                 return new InboxWaitResult
                 {
@@ -337,7 +344,9 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
                     Triage = state.Counts.Triage - state.Counts.AwaitingRefresh,
                     NewAttention = state.NewAttention.Count,
                     Engagements = state.Updates.Count,
-                    PollFailing = state.NewPollFailure
+                    PollFailing = state.NewPollFailure,
+                    ChannelChecks = state.ChannelChecks.Count,
+                    TeamsWrites = state.TeamsWrites.Count
                 };
             await changed.WaitAsync(cancellationToken);
         }
@@ -351,9 +360,11 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
         var poll = _store.ReadPollState();
         var ready = InboxPriority.Order(items.Where(i => i.State == InboxItemState.ShouldAddress && !i.IsSnoozed(now)), now);
         var auto = AutoOptions;
-        // Items auto review is about to claim are not offered for triage, so the manager never decides them twice.
+        var rules = _autoSettings.Rules;
+        var ruleBots = _autoSettings.Current;
+        // Items auto review or an ignore rule is about to take are not offered for triage, so the manager never decides them twice.
         var needsTriage = items.Where(i => i.State == InboxItemState.NeedsTriage && !i.IsSnoozed(now) &&
-            InboxAutoReviewRouting.Route(i, auto, now) == null).ToList();
+            InboxAutoReviewRouting.Route(i, auto, now) == null && InboxIgnoreRouting.Match(i, rules, ruleBots, now) == null).ToList();
         var clarify = items.Where(i => i.State == InboxItemState.AutoClarify && !i.IsSnoozed(now)).ToList();
         var candidates = needsTriage.Where(IsTriageEligible).Concat(clarify)
             .OrderBy(InboxPriority.Tier)
@@ -364,6 +375,9 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
         var jobStates = jobs.ToDictionary(j => j.Id, j => j.Mode == InboxEngagementMode.Auto && j.IsUnfinished
             ? "running" : $"{j.Status}|{j.LastSequence}|{j.LaunchError}", StringComparer.OrdinalIgnoreCase);
         var failingSince = PollFailingSince(poll, now);
+        var channelChecks = DueChannelChecks(now);
+        // Teams calls wait until the manager has no triage or channel read in hand, so it is told to make them only when free.
+        var teamsWrites = candidates.Count == 0 && channelChecks.Count == 0 ? DueTeamsWrites(items, jobs, now) : [];
         var revision = InboxJson.Hash(InboxJson.Serialize(new
         {
             IsRunning,
@@ -371,7 +385,9 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
             Triage = candidates.Select(i => new { i.Id, i.Version }),
             Jobs = jobStates.OrderBy(j => j.Key, StringComparer.Ordinal).Select(j => $"{j.Key}|{j.Value}"),
             poll.Error,
-            FailingSince = failingSince
+            FailingSince = failingSince,
+            Channels = channelChecks,
+            Teams = teamsWrites.Select(w => w.Id)
         }));
         return new WorkState(revision, ready, candidates,
             NewAttention: ready.Where(i => baseline == null || !baseline.Ready.Contains(i.Id)).ToList(),
@@ -389,7 +405,9 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
                 items.Count(i => i.State is InboxItemState.Watching or InboxItemState.WaitingExternal),
                 items.Count(i => i.ActiveEngagementId != null),
                 items.Count(i => i.State is InboxItemState.Done or InboxItemState.Dismissed),
-                items.Count(i => i.State is InboxItemState.AutoPending or InboxItemState.AutoClarify)));
+                items.Count(i => i.State is InboxItemState.AutoPending or InboxItemState.AutoClarify)),
+            ChannelChecks: channelChecks,
+            TeamsWrites: teamsWrites);
     }
 
     private WorkBaseline? IncludeSelfDecided(WorkBaseline? baseline, bool consume)
@@ -440,7 +458,8 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
     {
         var evidence = _store.GetItem(job.ItemId).Evidence;
         return new InboxEngagementUpdate(job.Id, job.ItemId, job.Status, job.Summary, job.LaunchError,
-            $"{evidence.Repository}#{evidence.Number}", evidence.Url, Clip(evidence.Title, 120), job.Mode == InboxEngagementMode.Auto);
+            $"{evidence.Repository}#{evidence.Number}", evidence.Url, Clip(evidence.Title, 120), job.Mode == InboxEngagementMode.Auto,
+            job.Origin);
     }
 
     private bool IsTriageEligible(InboxItem item) =>
@@ -496,7 +515,17 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
 
                 var errors = await EnrichPendingAsync(cancellationToken);
                 errors.AddRange(await RefreshTrackedAsync(cancellationToken));
+                // Before auto review, so an ignore rule wins for a pull request that both kinds of rule match.
+                errors.AddRange(await RunIgnoreRulesAsync(cancellationToken));
                 errors.AddRange(await RunAutoReviewAsync(cancellationToken));
+                // Channel checks and Teams retries come due with time, not an event, so tell any waiter to look again.
+                var dueAt = _clock.GetUtcNow();
+                if (DueChannelChecks(dueAt).Count > 0 || DueTeamsWrites(_store.ListItems(), _store.ListEngagements(), dueAt).Count > 0)
+                    Changed();
+                if (_channelError != null)
+                    errors.Add(_channelError);
+                if (_teamsError != null)
+                    errors.Add(_teamsError);
                 var deferredCount = _store.PendingNotifications(DateTimeOffset.MaxValue, int.MaxValue).Count;
                 if (deferredCount > 0 && errors.Count == 0)
                     errors.Add(state.Error ?? $"{deferredCount} notifications are waiting to retry enrichment; none were discarded.");
@@ -767,7 +796,7 @@ internal sealed partial class InboxCoordinator : IAsyncDisposable
             Body = Clip(item.Evidence.Body, 1500),
             WatchAllowed = item.Evidence.IsComplete,
             PersonalSignalExceptionRequired = pending.Any(InboxPriority.IsPersonal),
-            Notes = item.Evidence.ContextNotes.Take(8).Select(note => Clip(note, 300)).ToList(),
+            Notes = [.. RuleNotes(item), .. item.Evidence.ContextNotes.Take(8).Select(note => Clip(note, 300))],
             NewSignals = fresh.OrderBy(s => s.Generation).TakeLast(12)
                 .Select(s => new InboxPacketSignal(s.Kind, s.Actor, s.Target, s.CreatedAt, s.Url, s.AsCodeOwner, Clip(s.Body, 500)))
                 .ToList(),

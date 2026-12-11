@@ -59,7 +59,9 @@ public class InboxLauncherTests
         Assert.Contains("forward them to subagents", bootstrap);
         Assert.Contains("gh_inbox_report(envelopePath, reportJson)", bootstrap);
         Assert.Contains("captured IDs/generation and next sequence before per-item work", bootstrap);
-        Assert.Contains("required pr-review/repo-finder skills", bootstrap);
+        Assert.Contains("review workflow", bootstrap);
+        Assert.DoesNotContain("pr-review", bootstrap);
+        Assert.DoesNotContain("repo-finder", bootstrap);
         Assert.Contains("exact-draft posting approval gates", bootstrap);
         Assert.DoesNotContain("INJECTED TITLE", string.Join(" ", start.ArgumentList));
         Assert.DoesNotContain('\n', bootstrap);
