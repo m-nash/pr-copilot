@@ -552,13 +552,13 @@ internal static class SamplingHelper
         if (!string.IsNullOrEmpty(comment.FilePath))
         {
             var (fileOk, fileContent) = await GitHubCliExecutor.FetchFileContentAsync(
-                state.Owner, state.Repo, comment.FilePath, state.HeadBranch,
+                state.Repository, comment.FilePath, state.HeadBranch,
                 aroundLine: comment.Line, contextLines: 30);
             if (fileOk)
                 fileContext = $"\n\nFile content around line {comment.Line}:\n```\n{fileContent}\n```";
 
             var (diffOk, diff) = await GitHubCliExecutor.FetchPrFileDiffAsync(
-                state.Owner, state.Repo, state.PrNumber, comment.FilePath);
+                state.Repository, state.PrNumber, comment.FilePath);
             if (diffOk)
                 diffContext = $"\n\nPR diff for {comment.FilePath}:\n```diff\n{diff}\n```";
         }

@@ -537,12 +537,12 @@ public class MonitorFlowToolsTests : IDisposable
     {
         ServePrStatus("owner", checkRuns: checkRunsBefore, statuses: statusesBefore);
         var state = new MonitorState { Owner = "owner", Repo = "repo", PrNumber = 42, PrAuthor = "fixture-author", CurrentUser = "fixture-author" };
-        state.ApplyStatus(await PrStatusFetcher.FetchStatusAsync("owner", "repo", 42, state.PrAuthor, state.CurrentUser));
+        state.ApplyStatus(await PrStatusFetcher.FetchStatusAsync(state.Repository, 42, state.PrAuthor, state.CurrentUser));
         state.CurrentState = MonitorStateId.AwaitingUser;
         state.CiFailureFlow = CiFailureFlowState.InvestigationResults;
         ServePrStatus("owner", checkRuns: checkRunsAfter, statuses: statusesAfter);
 
-        var status = await PrStatusFetcher.FetchStatusAsync("owner", "repo", 42, state.PrAuthor, state.CurrentUser);
+        var status = await PrStatusFetcher.FetchStatusAsync(state.Repository, 42, state.PrAuthor, state.CurrentUser);
 
         Assert.False(MonitorTransitions.IsPendingPromptCurrent(state, status));
     }
@@ -1432,6 +1432,59 @@ public class MonitorFlowToolsTests : IDisposable
         Assert.Equal("error", response.RootElement.GetProperty("action").GetString());
         Assert.False(GetSessions().ContainsKey($"pr-{owner}-repo-42"));
         Assert.Empty(_gh.ReadRequests());
+    }
+
+    [Theory]
+    [InlineData("msft.ghe.com --hostname evil.ghe.com", "owner", "repo")]
+    [InlineData("https://msft.ghe.com", "owner", "repo")]
+    [InlineData(null, "owner --hostname evil.ghe.com", "repo")]
+    [InlineData(null, "owner", "repo --hostname evil.ghe.com")]
+    public async Task PrMonitorStart_InvalidRepository_ReturnsErrorWithoutRunningGh(string? host, string owner, string repo)
+    {
+        using var response = JsonDocument.Parse(await new MonitorFlowTools().PrMonitorStart(owner, repo, 42, "", host: host));
+
+        Assert.Equal("error", response.RootElement.GetProperty("action").GetString());
+        Assert.Empty(_gh.ReadRequests());
+    }
+
+    [Fact]
+    public async Task PrMonitorStart_EnterpriseHost_KeepsMonitorAndCredentialsOnThatHost()
+    {
+        foreach (var name in GitHubCli.TokenVariables)
+            _gh.SetEnvironmentVariable(name, "fixture-token");
+        _gh.CompleteStartupSuccessfully();
+        var owner = $"fixture-{Guid.NewGuid():N}";
+        _gh.RespondToPages($"repos/{owner}/repo/pulls/42",
+            $$"""{"title":"Enterprise PR","body":"","sha":"fixture-sha","head_branch":"fixture","base_branch":"","url":"https://msft.ghe.com/{{owner}}/repo/pull/42","author":"fixture-author","mergeable":true,"mergeable_state":"clean","state":"open","merged":false}""");
+        var state = new MonitorState { Host = "msft.ghe.com", Owner = owner, Repo = "repo", PrNumber = 42, SessionFolder = _gh.DirectoryPath };
+        File.WriteAllText(state.LogFile + ".viewer.pid",
+            Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var monitorId = $"pr-msft.ghe.com-{owner}-repo-42";
+        try
+        {
+            using var response = JsonDocument.Parse(
+                await new MonitorFlowTools().PrMonitorStart(owner, "repo", 42, _gh.DirectoryPath, host: "MSFT.ghe.com"));
+
+            Assert.Equal(monitorId, response.RootElement.GetProperty("monitor_id").GetString());
+            Assert.Equal("msft.ghe.com", GetSessions()[monitorId].State.Host);
+            var environments = _gh.ReadEnvironments();
+            Assert.NotEmpty(environments);
+            Assert.All(environments, environment =>
+            {
+                Assert.Equal("msft.ghe.com", environment.Host);
+                Assert.Empty(environment.Tokens);
+            });
+            Assert.DoesNotContain("fixture-token", File.ReadAllText(state.LogFile));
+            Assert.DoesNotContain("fixture-token", File.ReadAllText(state.DebugLogFile));
+        }
+        finally
+        {
+            if (GetSessions().TryRemove(monitorId, out var session))
+            {
+                session.StopPermanently();
+                session.Dispose();
+            }
+        }
     }
 
     [Fact]

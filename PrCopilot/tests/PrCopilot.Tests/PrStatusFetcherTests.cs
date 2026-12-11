@@ -8,6 +8,7 @@ namespace PrCopilot.Tests;
 [Collection("GitHub CLI")]
 public class PrStatusFetcherTests : IDisposable
 {
+    private static readonly GitHubRepo Repository = new(GitHubRepo.DefaultHost, "owner", "repo");
     private readonly FakeGitHubCliFixture _gh = new();
 
     [Fact]
@@ -17,7 +18,7 @@ public class PrStatusFetcherTests : IDisposable
             """[{"user":{"login":"early-reviewer"},"state":"APPROVED","commit_id":"old-sha","submitted_at":"2026-10-27T02:45:08Z"}]""",
             """[{"user":{"login":"late-reviewer"},"state":"APPROVED","commit_id":"head-sha","submitted_at":"2026-10-30T21:02:17Z"}]""");
 
-        var result = await PrStatusFetcher.FetchReviewsAsync("owner", "repo", 42, "head-sha");
+        var result = await PrStatusFetcher.FetchReviewsAsync(Repository, 42, "head-sha");
 
         Assert.Equal("late-reviewer", Assert.Single(result.Approvals).Author);
         Assert.Equal("early-reviewer", Assert.Single(result.StaleApprovals).Author);
@@ -36,7 +37,7 @@ public class PrStatusFetcherTests : IDisposable
             ]
             """);
 
-        var result = await PrStatusFetcher.FetchReviewsAsync("owner", "repo", 42, "head-sha");
+        var result = await PrStatusFetcher.FetchReviewsAsync(Repository, 42, "head-sha");
 
         var approval = Assert.Single(result.Approvals);
         Assert.Equal("approver", approval.Author);
@@ -51,7 +52,7 @@ public class PrStatusFetcherTests : IDisposable
             ReviewThreadPage("resolved-thread", isResolved: true, hasNextPage: true),
             ReviewThreadPage("open-thread", isResolved: false, hasNextPage: false));
 
-        var comments = await PrStatusFetcher.FetchUnresolvedCommentsAsync("owner", "repo", 42, "author");
+        var comments = await PrStatusFetcher.FetchUnresolvedCommentsAsync(Repository, 42, "author");
 
         Assert.Equal("open-thread", Assert.Single(comments).Id);
     }
@@ -61,9 +62,21 @@ public class PrStatusFetcherTests : IDisposable
     {
         _gh.RespondToPages("graphql", ReviewThreadPage("open-thread", isResolved: false, hasNextPage: false));
 
-        var comment = Assert.Single(await PrStatusFetcher.FetchUnresolvedCommentsAsync("owner", "repo", 42, "author"));
+        var comment = Assert.Single(await PrStatusFetcher.FetchUnresolvedCommentsAsync(Repository, 42, "author"));
 
         Assert.Equal("MEMBER", comment.AuthorAssociation);
+    }
+
+    [Fact]
+    public async Task FetchUnresolvedCommentsAsync_KeepsGitHubActionsThreads()
+    {
+        // Workflow reviewers such as Azure/azure-sdk-for-net's pr-re-review post their threads as github-actions[bot].
+        _gh.RespondToPages("graphql", ReviewThreadPage("re-review-thread", isResolved: false, hasNextPage: false,
+            author: new { login = "github-actions", __typename = "Bot" }));
+
+        var comment = Assert.Single(await PrStatusFetcher.FetchUnresolvedCommentsAsync(Repository, 42, "author"));
+
+        Assert.Equal("github-actions[bot]", comment.Author);
     }
 
     [Fact]
@@ -74,7 +87,7 @@ public class PrStatusFetcherTests : IDisposable
             """{"check_runs":[{"name":"test","status":"completed","conclusion":"failure"}]}""");
         _gh.RespondToPages("repos/owner/repo/commits/head-sha/status", """{"statuses":[]}""");
 
-        var result = await PrStatusFetcher.FetchCheckRunsAsync("owner", "repo", "head-sha");
+        var result = await PrStatusFetcher.FetchCheckRunsAsync(Repository, "head-sha");
 
         Assert.Equal(1, result.Counts.Failed);
         Assert.Equal("test", Assert.Single(result.Failures).Name);
@@ -88,12 +101,12 @@ public class PrStatusFetcherTests : IDisposable
             """{"statuses":[{"context":"license/cla","state":"success"}]}""",
             """{"statuses":[{"context":"legacy-ci","state":"failure"}]}""");
 
-        var result = await PrStatusFetcher.FetchCheckRunsAsync("owner", "repo", "head-sha");
+        var result = await PrStatusFetcher.FetchCheckRunsAsync(Repository, "head-sha");
 
         Assert.Equal(1, result.Counts.Failed);
     }
 
-    private static string ReviewThreadPage(string threadId, bool isResolved, bool hasNextPage) => JsonSerializer.Serialize(new
+    private static string ReviewThreadPage(string threadId, bool isResolved, bool hasNextPage, object? author = null) => JsonSerializer.Serialize(new
     {
         data = new
         {
@@ -113,7 +126,7 @@ public class PrStatusFetcherTests : IDisposable
                                 comments = new
                                 {
                                     totalCount = 1,
-                                    nodes = new[] { new { author = new { login = "reviewer" }, authorAssociation = "MEMBER", body = "Please fix", url = "https://github.com/owner/repo/pull/42" } }
+                                    nodes = new[] { new { author = author ?? new { login = "reviewer" }, authorAssociation = "MEMBER", body = "Please fix", url = "https://github.com/owner/repo/pull/42" } }
                                 }
                             }
                         }

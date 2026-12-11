@@ -331,7 +331,7 @@ public class MonitorFlowTools
 
             // Check if copilot is already in the requested reviewers list
             var requestedReviewers = await PrStatusFetcher.FetchRequestedReviewersAsync(
-                state.Owner, state.Repo, state.PrNumber);
+                state.Repository, state.PrNumber);
             if (requestedReviewers == null)
             {
                 DebugLogger.Log("CopilotReview", "Could not fetch requested reviewers (API failure) — skipping to avoid redundant requests");
@@ -345,7 +345,7 @@ public class MonitorFlowTools
 
             // Request using the bot's full login name
             var (success, output) = await GitHubCliExecutor.RequestReviewAsync(
-                state.Owner, state.Repo, state.PrNumber, copilotRequestName);
+                state.Repository, state.PrNumber, copilotRequestName);
 
             if (!success)
             {
@@ -356,7 +356,7 @@ public class MonitorFlowTools
             // GitHub API returns 200 even when a reviewer isn't valid for the repo —
             // it silently drops invalid names. Verify copilot was actually added.
             var postRequestReviewers = await PrStatusFetcher.FetchRequestedReviewersAsync(
-                state.Owner, state.Repo, state.PrNumber);
+                state.Repository, state.PrNumber);
             if (postRequestReviewers != null && copilotAliases.Any(alias => postRequestReviewers.Contains(alias)))
             {
                 DebugLogger.Log("CopilotReview", "Copilot review requested and verified successfully");
@@ -433,13 +433,16 @@ public class MonitorFlowTools
         [Description("Pull request number")] int prNumber,
         [Description("Session folder path for log/trigger/debug files")] string sessionFolder,
         [Description(ModeDescription)] string? mode = null,
+        [Description("Hostname from the PR URL, such as msft.ghe.com. Omit for github.com.")] string? host = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!TryParseMode(mode, out var autoMode))
             return InvalidModeResponse(mode);
+        if (!GitHubRepo.TryCreate(host, owner, repo, out var repository, out var repositoryError))
+            return JsonSerializer.Serialize(new { action = "error", message = repositoryError }, _jsonOptions);
 
-        var monitorId = $"pr-{owner}-{repo}-{prNumber}";
+        var monitorId = MonitorIdFor(repository, prNumber);
         var initialization = _initializations.GetOrAdd(monitorId, key => new Lazy<Task<string>>(() =>
         {
             var task = InitializeAsync();
@@ -455,7 +458,7 @@ public class MonitorFlowTools
         {
             try
             {
-                return await InitializeMonitorAsync(owner, repo, prNumber, sessionFolder, CancellationToken.None);
+                return await InitializeMonitorAsync(repository, prNumber, sessionFolder, CancellationToken.None);
             }
             finally
             {
@@ -465,15 +468,16 @@ public class MonitorFlowTools
         }
     }
 
+    internal static string MonitorIdFor(GitHubRepo repository, int prNumber) => $"pr-{repository.Slug}-{prNumber}";
+
     private async Task<string> InitializeMonitorAsync(
-        string owner,
-        string repo,
+        GitHubRepo repository,
         int prNumber,
         string sessionFolder,
         CancellationToken cancellationToken)
     {
-        var monitorId = $"pr-{owner}-{repo}-{prNumber}";
-        DebugLogger.Log("PrMonitorStart", $"Called: owner={owner}, repo={repo}, pr={prNumber}");
+        var monitorId = MonitorIdFor(repository, prNumber);
+        DebugLogger.Log("PrMonitorStart", $"Called: repository={repository.DisplayName}, pr={prNumber}");
 
         // If there's already an active session for this PR, reuse it.
         // This handles the Esc → resume case: the old poll loop is still alive,
@@ -513,29 +517,29 @@ public class MonitorFlowTools
         cancellationToken.ThrowIfCancellationRequested();
 
         // Fetch all PR data
-        var prInfo = await PrStatusFetcher.FetchPrInfoAsync(owner, repo, prNumber);
+        var prInfo = await PrStatusFetcher.FetchPrInfoAsync(repository, prNumber);
 
         // Get the current authenticated GitHub user
         var currentUser = "";
         try
         {
-            currentUser = await PrStatusFetcher.FetchCurrentUserAsync();
+            currentUser = await PrStatusFetcher.FetchCurrentUserAsync(repository.Host);
         }
         catch
         {
             currentUser = prInfo.Author; // fallback to PR author if gh fails
         }
 
-        var checkResult = await PrStatusFetcher.FetchCheckRunsAsync(owner, repo, prInfo.HeadSha);
+        var checkResult = await PrStatusFetcher.FetchCheckRunsAsync(repository, prInfo.HeadSha);
 
-        var reviewResult = await PrStatusFetcher.FetchReviewsAsync(owner, repo, prNumber, prInfo.HeadSha);
-        var allComments = await PrStatusFetcher.FetchAndCleanUnresolvedCommentsAsync(owner, repo, prNumber, prInfo.Author, currentUser, reviewResult.Approvals);
+        var reviewResult = await PrStatusFetcher.FetchReviewsAsync(repository, prNumber, prInfo.HeadSha);
+        var allComments = await PrStatusFetcher.FetchAndCleanUnresolvedCommentsAsync(repository, prNumber, prInfo.Author, currentUser, reviewResult.Approvals);
 
         // Fetch branch protection conversation requirement (cached for session lifetime)
         var requiresConversationResolution = false;
         if (!string.IsNullOrEmpty(prInfo.BaseBranch))
         {
-            requiresConversationResolution = await PrStatusFetcher.FetchRequiresConversationResolutionAsync(owner, repo, prInfo.BaseBranch);
+            requiresConversationResolution = await PrStatusFetcher.FetchRequiresConversationResolutionAsync(repository, prInfo.BaseBranch);
         }
 
         DebugLogger.Log("PrMonitorStart", $"Fetched: {checkResult.Counts.Total} checks ({checkResult.Counts.Failed} failed), {reviewResult.Approvals.Count} approvals, {allComments.Count} comments, conversationResolution={requiresConversationResolution}");
@@ -543,8 +547,9 @@ public class MonitorFlowTools
         // Build state
         var state = new MonitorState
         {
-            Owner = owner,
-            Repo = repo,
+            Host = repository.Host,
+            Owner = repository.Owner,
+            Repo = repository.Name,
             PrNumber = prNumber,
             PrTitle = prInfo.Title,
             PrBody = prInfo.Body,
@@ -650,7 +655,7 @@ public class MonitorFlowTools
         {
             try
             {
-                githubUser = await PrStatusFetcher.FetchCurrentUserAsync();
+                githubUser = await PrStatusFetcher.FetchCurrentUserAsync(GitHubRepo.DefaultHost);
                 DebugLogger.Log("PrMonitorStartAll", $"Auto-detected user: {githubUser}");
             }
             catch (Exception ex)
@@ -685,8 +690,14 @@ public class MonitorFlowTools
         {
             try
             {
-                await PrMonitorStart(pr.Owner, pr.Repo, pr.Number, sessionFolder, mode, cancellationToken);
-                var monitorId = $"pr-{pr.Owner}-{pr.Repo}-{pr.Number}";
+                var start = JsonNode.Parse(await PrMonitorStart(pr.Owner, pr.Repo, pr.Number, sessionFolder, mode, cancellationToken: cancellationToken));
+                if (start?["action"]?.GetValue<string>() == "error")
+                {
+                    failures.Add(new { repo = $"{pr.Owner}/{pr.Repo}", pr_number = pr.Number, error = start["message"]?.GetValue<string>() });
+                    continue;
+                }
+
+                var monitorId = MonitorIdFor(new GitHubRepo(GitHubRepo.DefaultHost, pr.Owner, pr.Repo), pr.Number);
                 monitorIds.Add(monitorId);
                 results.Add(new
                 {
@@ -1490,7 +1501,7 @@ public class MonitorFlowTools
         await ApplyStatusAndCheckTerminalAsync(state, await FetchStatusAsync(state), cancellationToken);
 
     private static Task<PrStatus> FetchStatusAsync(MonitorState state, bool cleanUpThreads = true) =>
-        PrStatusFetcher.FetchStatusAsync(state.Owner, state.Repo, state.PrNumber, state.PrAuthor, state.CurrentUser, cleanUpThreads);
+        PrStatusFetcher.FetchStatusAsync(state.Repository, state.PrNumber, state.PrAuthor, state.CurrentUser, cleanUpThreads);
 
     /// <summary>
     /// Records freshly read PR data the way a poll does and checks for terminal states.
@@ -1836,7 +1847,7 @@ public class MonitorFlowTools
                         };
                     }
 
-                    var (success, output) = await GitHubCliExecutor.ResolveThreadAsync(comment.Id);
+                    var (success, output) = await GitHubCliExecutor.ResolveThreadAsync(state.Repository, comment.Id);
                     DebugLogger.Log("AutoExec", $"resolve_thread {comment.Id}: success={success}");
 
                     if (!success)
@@ -1881,7 +1892,7 @@ public class MonitorFlowTools
                     {
                         // Check if reviewer already has a pending review request (ground truth from API)
                         var alreadyRequested = await PrStatusFetcher.FetchRequestedReviewersAsync(
-                            state.Owner, state.Repo, state.PrNumber);
+                            state.Repository, state.PrNumber);
                         if (alreadyRequested is not null && alreadyRequested.Contains(reviewer))
                         {
                             DebugLogger.Log("AutoExec", $"request_review {reviewer}: skipped — already in requested_reviewers");
@@ -1893,7 +1904,7 @@ public class MonitorFlowTools
                         try
                         {
                             var freshComments = await PrStatusFetcher.FetchUnresolvedCommentsAsync(
-                                state.Owner, state.Repo, state.PrNumber, state.PrAuthor, state.CurrentUser);
+                                state.Repository, state.PrNumber, state.PrAuthor, state.CurrentUser);
                             var hasUnresolved = freshComments.Any(c =>
                                 string.Equals(c.Author, reviewer, StringComparison.OrdinalIgnoreCase) && !c.IsWaitingForReply);
                             if (hasUnresolved)
@@ -1908,7 +1919,7 @@ public class MonitorFlowTools
                             DebugLogger.Log("AutoExec", $"request_review fresh check failed (non-critical): {ex.Message}");
                         }
 
-                        var (success, output) = await GitHubCliExecutor.RequestReviewAsync(state.Owner, state.Repo, state.PrNumber, reviewer);
+                        var (success, output) = await GitHubCliExecutor.RequestReviewAsync(state.Repository, state.PrNumber, reviewer);
                         DebugLogger.Log("AutoExec", $"request_review {reviewer}: success={success}");
                         // Non-critical — continue even if re-request fails
                         if (!success)
@@ -1921,7 +1932,7 @@ public class MonitorFlowTools
                     if (await RecheckBeforeMergeAsync(state, cancellationToken) is { } changed)
                         return changed;
 
-                    var (success, output) = await GitHubCliExecutor.MergePrAsync(state.Owner, state.Repo, state.PrNumber, state.HeadSha);
+                    var (success, output) = await GitHubCliExecutor.MergePrAsync(state.Repository, state.PrNumber, state.HeadSha);
                     DebugLogger.Log("AutoExec", $"merge_pr #{state.PrNumber}: success={success}");
 
                     if (!success)
@@ -1970,7 +1981,7 @@ public class MonitorFlowTools
                     if (await RecheckBeforeMergeAsync(state, cancellationToken) is { } changed)
                         return changed;
 
-                    var (success, output) = await GitHubCliExecutor.MergePrAdminAsync(state.Owner, state.Repo, state.PrNumber, state.HeadSha);
+                    var (success, output) = await GitHubCliExecutor.MergePrAdminAsync(state.Repository, state.PrNumber, state.HeadSha);
                     DebugLogger.Log("AutoExec", $"merge_pr_admin #{state.PrNumber}: success={success}");
 
                     if (!success)
@@ -2000,7 +2011,7 @@ public class MonitorFlowTools
             case "run_new_build":
                 {
                     // Fetch the latest HEAD SHA — state.HeadSha may be stale if commits were pushed
-                    var freshPr = await PrStatusFetcher.FetchPrInfoAsync(state.Owner, state.Repo, state.PrNumber);
+                    var freshPr = await PrStatusFetcher.FetchPrInfoAsync(state.Repository, state.PrNumber);
                     var latestSha = !string.IsNullOrWhiteSpace(freshPr.HeadSha)
                         ? freshPr.HeadSha
                         : state.HeadSha;
@@ -2024,7 +2035,7 @@ public class MonitorFlowTools
                     }
 
                     var (success, output) = await GitHubCliExecutor.PushEmptyCommitAsync(
-                        state.Owner, state.Repo, state.HeadBranch, latestSha);
+                        state.Repository, state.HeadBranch, latestSha);
                     DebugLogger.Log("AutoExec", $"run_new_build: success={success}, output={output}");
 
                     if (!success)
@@ -2051,7 +2062,7 @@ public class MonitorFlowTools
                     foreach (var reviewer in state.PendingStaleApprovalNotifications)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        var (success, output) = await GitHubCliExecutor.RequestReviewAsync(state.Owner, state.Repo, state.PrNumber, reviewer);
+                        var (success, output) = await GitHubCliExecutor.RequestReviewAsync(state.Repository, state.PrNumber, reviewer);
                         DebugLogger.Log("AutoExec", $"re_request_stale_reviews {reviewer}: success={success}{(success ? "" : $", output={output}")}");
                         if (!success)
                             failures[reviewer] = output;
@@ -2072,7 +2083,7 @@ public class MonitorFlowTools
     {
         try
         {
-            var current = (await PrStatusFetcher.FetchPrInfoAsync(state.Owner, state.Repo, state.PrNumber)).HeadSha;
+            var current = (await PrStatusFetcher.FetchPrInfoAsync(state.Repository, state.PrNumber)).HeadSha;
             return string.IsNullOrEmpty(current) || string.Equals(current, state.HeadSha, StringComparison.OrdinalIgnoreCase)
                 ? null
                 : current;
@@ -2114,7 +2125,7 @@ public class MonitorFlowTools
         for (int attempt = 1; attempt <= maxRetries; attempt++)
         {
             var (success, output) = await GitHubCliExecutor.PostThreadReplyAsync(
-                state.Owner, state.Repo, state.PrNumber, comment.RestCommentId.Value, replyText);
+                state.Repository, state.PrNumber, comment.RestCommentId.Value, replyText);
             DebugLogger.Log("AutoExec", $"post_thread_reply {comment.Id} (REST ID {comment.RestCommentId.Value}): attempt={attempt}, success={success}");
 
             if (success)
@@ -2226,7 +2237,7 @@ public class MonitorFlowTools
 
         // Fetch current requested reviewers from GitHub — this is the source of truth
         var alreadyRequested = await PrStatusFetcher.FetchRequestedReviewersAsync(
-            state.Owner, state.Repo, state.PrNumber);
+            state.Repository, state.PrNumber);
 
         // If the API call failed, skip re-request logic to avoid false positives
         if (alreadyRequested is null)
@@ -2255,7 +2266,7 @@ public class MonitorFlowTools
                 continue;
 
             DebugLogger.Log("PollLoop", $"Re-requesting review from {reviewer} — all their comments are waiting-for-reply");
-            var (success, output) = await GitHubCliExecutor.RequestReviewAsync(state.Owner, state.Repo, state.PrNumber, reviewer);
+            var (success, output) = await GitHubCliExecutor.RequestReviewAsync(state.Repository, state.PrNumber, reviewer);
             if (success)
                 DebugLogger.Log("PollLoop", $"Re-requested review from {reviewer}");
             else

@@ -2710,6 +2710,19 @@ public class StateMachineTests
     }
 
     [Fact]
+    public void ShouldReRequestReview_GitHubActionsBot_ReturnsFalse()
+    {
+        var state = CreateState();
+        state.PrAuthor = "pr-author";
+        state.CurrentUser = "current-user";
+        state.UnresolvedComments = [MakeComment("c1", "github-actions[bot]")];
+        state.CurrentCommentIndex = 0;
+
+        // GitHub can't request a review from github-actions[bot]
+        Assert.False(MonitorTransitions.ShouldReRequestReview(state, "github-actions[bot]"));
+    }
+
+    [Fact]
     public void ShouldReRequestReview_AlreadyReRequested_ReturnsFalse()
     {
         var state = CreateState();
@@ -3763,6 +3776,18 @@ public class StateMachineTests
         Assert.Equal(parsed, AutoCommentResult.TryParseIssueReference(reference, "test-owner", "test-repo",
             out var actualOwner, out var actualRepo, out var actualNumber));
         Assert.Equal((owner, repo, number), (actualOwner, actualRepo, actualNumber));
+    }
+
+    [Fact]
+    public void BuildAutoAddressInstructions_EnterpriseHost_PointsAgentCommandsAtHost()
+    {
+        var state = CreateState();
+        state.Host = "msft.ghe.com";
+
+        var instructions = MonitorTransitions.BuildAutoAddressInstructions(state);
+
+        Assert.Contains("local clone of msft.ghe.com/test-owner/test-repo", instructions);
+        Assert.Contains("gh api graphql --hostname msft.ghe.com -f query='query { node(id:", instructions);
     }
 
     #endregion

@@ -34,6 +34,18 @@ if (!string.IsNullOrEmpty(startupDirectory) &&
 
 File.AppendAllText(captureFile, JsonSerializer.Serialize(args) + Environment.NewLine);
 
+// Records the host gh was pointed at and which token variables it could read; never the token values.
+var environmentCaptureFile = Environment.GetEnvironmentVariable("PR_COPILOT_TEST_GH_ENV_CAPTURE");
+if (!string.IsNullOrEmpty(environmentCaptureFile))
+{
+    string[] tokenVariables = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+    File.AppendAllText(environmentCaptureFile, JsonSerializer.Serialize(new
+    {
+        host = Environment.GetEnvironmentVariable("GH_HOST"),
+        tokens = tokenVariables.Where(name => Environment.GetEnvironmentVariable(name) != null).ToArray()
+    }) + Environment.NewLine);
+}
+
 var routesFile = Environment.GetEnvironmentVariable("PR_COPILOT_TEST_GH_ROUTES");
 if (!string.IsNullOrEmpty(routesFile) && args is ["api", var routedEndpoint, .. var routeOptions])
 {

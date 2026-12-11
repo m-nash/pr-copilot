@@ -22,11 +22,13 @@ public static class PrStatusFetcher
         "Handle pull_request_target opened event with azure login"
     };
 
+    private const string GitHubActionsBot = "github-actions[bot]";
+
     // CI/infrastructure bots to filter from reviews and comments
     private static readonly HashSet<string> CiBots = new(StringComparer.OrdinalIgnoreCase)
     {
         "azure-sdk[bot]",
-        "github-actions[bot]",
+        GitHubActionsBot,
         "azure-pipelines[bot]",
         "codecov[bot]",
         "dependabot[bot]",
@@ -34,23 +36,24 @@ public static class PrStatusFetcher
     };
 
     /// <summary>
-    /// Fetches the authenticated GitHub user's login name.
+    /// Fetches the authenticated user's login on <paramref name="host"/>.
     /// Uses the user's own gh CLI auth (keyring) by stripping any injected tokens
     /// from the Copilot CLI host, which would otherwise authenticate as "Copilot".
     /// </summary>
-    public static async Task<string> FetchCurrentUserAsync()
+    public static async Task<string> FetchCurrentUserAsync(string host)
     {
-        var login = await RunGhAsync("api user --jq .login", stripTokenEnv: true);
+        var login = await RunGhAsync("api user --jq .login", host, stripTokenEnv: true);
         return login.Trim();
     }
 
     /// <summary>
     /// Fetches PR info: title, body, head SHA/branch, base branch, URL, author, and mergeable state.
     /// </summary>
-    public static async Task<PrInfo> FetchPrInfoAsync(string owner, string repo, int prNumber)
+    public static async Task<PrInfo> FetchPrInfoAsync(GitHubRepo repo, int prNumber)
     {
         var json = await RunGhAsync(
-            $"api repos/{owner}/{repo}/pulls/{prNumber} --jq \"{{title: .title, body: .body, sha: .head.sha, head_branch: .head.ref, base_branch: .base.ref, url: .html_url, author: .user.login, mergeable: .mergeable, mergeable_state: .mergeable_state, state: .state, merged: .merged}}\"");
+            $"api repos/{repo.Owner}/{repo.Name}/pulls/{prNumber} --jq \"{{title: .title, body: .body, sha: .head.sha, head_branch: .head.ref, base_branch: .base.ref, url: .html_url, author: .user.login, mergeable: .mergeable, mergeable_state: .mergeable_state, state: .state, merged: .merged}}\"",
+            repo.Host);
 
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -76,17 +79,17 @@ public static class PrStatusFetcher
     /// Polls also resolve threads that need no further reply; re-checks before re-showing a prompt or merging pass
     /// <paramref name="cleanUpThreads"/> false, because they must not write to GitHub before the user answers.
     /// </summary>
-    public static async Task<PrStatus> FetchStatusAsync(string owner, string repo, int prNumber, string prAuthor, string currentUser, bool cleanUpThreads = true)
+    public static async Task<PrStatus> FetchStatusAsync(GitHubRepo repo, int prNumber, string prAuthor, string currentUser, bool cleanUpThreads = true)
     {
-        var info = await FetchPrInfoAsync(owner, repo, prNumber);
+        var info = await FetchPrInfoAsync(repo, prNumber);
         if (info.IsMerged)
             return new PrStatus { Info = info };
 
-        var checks = await FetchCheckRunsAsync(owner, repo, info.HeadSha);
-        var reviews = await FetchReviewsAsync(owner, repo, prNumber, info.HeadSha);
+        var checks = await FetchCheckRunsAsync(repo, info.HeadSha);
+        var reviews = await FetchReviewsAsync(repo, prNumber, info.HeadSha);
         var comments = cleanUpThreads
-            ? await FetchAndCleanUnresolvedCommentsAsync(owner, repo, prNumber, prAuthor, currentUser, reviews.Approvals)
-            : await FetchUnresolvedCommentsAsync(owner, repo, prNumber, prAuthor, currentUser);
+            ? await FetchAndCleanUnresolvedCommentsAsync(repo, prNumber, prAuthor, currentUser, reviews.Approvals)
+            : await FetchUnresolvedCommentsAsync(repo, prNumber, prAuthor, currentUser);
         return new PrStatus
         {
             Info = info,
@@ -101,11 +104,11 @@ public static class PrStatusFetcher
     /// Fetches check runs with filtering, dedup, and legacy status merge.
     /// Matches the exact GitHub PR UI counts.
     /// </summary>
-    public static async Task<CheckRunResult> FetchCheckRunsAsync(string owner, string repo, string headSha)
+    public static async Task<CheckRunResult> FetchCheckRunsAsync(GitHubRepo repo, string headSha)
     {
         // Fetch every page of check runs (per_page=100 — API defaults to 30)
         var checkRunsJson = await RunGhAsync(
-            $"api \"repos/{owner}/{repo}/commits/{headSha}/check-runs?per_page=100\" --paginate --slurp");
+            $"api \"repos/{repo.Owner}/{repo.Name}/commits/{headSha}/check-runs?per_page=100\" --paginate --slurp", repo.Host);
 
         using var checkDoc = JsonDocument.Parse(checkRunsJson);
         var checkRuns = checkDoc.RootElement.EnumerateArray()
@@ -162,7 +165,7 @@ public static class PrStatusFetcher
 
         // Fetch every page of legacy commit statuses (API defaults to 30 per page) and merge
         var legacyJson = await RunGhAsync(
-            $"api \"repos/{owner}/{repo}/commits/{headSha}/status?per_page=100\" --paginate --slurp");
+            $"api \"repos/{repo.Owner}/{repo.Name}/commits/{headSha}/status?per_page=100\" --paginate --slurp", repo.Host);
 
         using var legacyDoc = JsonDocument.Parse(legacyJson);
         var statuses = legacyDoc.RootElement.EnumerateArray()
@@ -191,10 +194,10 @@ public static class PrStatusFetcher
     /// <summary>
     /// Fetches every page of reviews and classifies each reviewer's latest verdict as a current or stale approval.
     /// </summary>
-    public static async Task<ReviewResult> FetchReviewsAsync(string owner, string repo, int prNumber, string headSha)
+    public static async Task<ReviewResult> FetchReviewsAsync(GitHubRepo repo, int prNumber, string headSha)
     {
         var json = await RunGhAsync(
-            $"api \"repos/{owner}/{repo}/pulls/{prNumber}/reviews?per_page=100\" --paginate --slurp");
+            $"api \"repos/{repo.Owner}/{repo.Name}/pulls/{prNumber}/reviews?per_page=100\" --paginate --slurp", repo.Host);
 
         using var doc = JsonDocument.Parse(json);
         var reviews = doc.RootElement.EnumerateArray().SelectMany(page => page.EnumerateArray());
@@ -256,14 +259,14 @@ public static class PrStatusFetcher
     /// Fetches unresolved review comment threads via GraphQL.
     /// Classifies threads as "needs action" vs "waiting for reply" based on last commenter.
     /// </summary>
-    public static async Task<List<CommentInfo>> FetchUnresolvedCommentsAsync(string owner, string repo, int prNumber, string prAuthor = "", string currentUser = "")
+    public static async Task<List<CommentInfo>> FetchUnresolvedCommentsAsync(GitHubRepo repo, int prNumber, string prAuthor = "", string currentUser = "")
     {
         // Use GraphQL to get review threads with resolution status
         // Fetch first comment (original) and last comment (to check who replied last).
         // gh --paginate follows reviewThreads pages through $endCursor and pageInfo.
         var query = $$"""
             query($endCursor: String) {
-              repository(owner: \"{{owner}}\", name: \"{{repo}}\") {
+              repository(owner: \"{{repo.Owner}}\", name: \"{{repo.Name}}\") {
                 pullRequest(number: {{prNumber}}) {
                   reviewThreads(first: 100, after: $endCursor) {
                     pageInfo { hasNextPage endCursor }
@@ -297,7 +300,7 @@ public static class PrStatusFetcher
             }
             """;
 
-        var json = await RunGhAsync($"api graphql --paginate --slurp -f query=\"{query.Replace("\n", " ")}\"");
+        var json = await RunGhAsync($"api graphql --paginate --slurp -f query=\"{query.Replace("\n", " ")}\"", repo.Host);
 
         using var doc = JsonDocument.Parse(json);
         var threads = doc.RootElement.EnumerateArray().SelectMany(page => page
@@ -324,8 +327,9 @@ public static class PrStatusFetcher
             var firstComment = nodes[0];
             var author = NormalizeBotLogin(firstComment.GetProperty("author"));
 
-            // Skip CI bot comments (but NOT copilot-pull-request-reviewer[bot])
-            if (IsCiBot(author))
+            // Skip CI bot comments (but NOT copilot-pull-request-reviewer[bot]). Keep github-actions[bot] threads:
+            // workflow reviewers such as pr-re-review post them, and an unresolved thread can block merge.
+            if (IsCiBot(author) && !author.Equals(GitHubActionsBot, StringComparison.OrdinalIgnoreCase))
                 continue;
 
             // Determine if PR author is the last replier
@@ -385,9 +389,9 @@ public static class PrStatusFetcher
     /// AFTER we replied — approval after our reply implies acceptance.
     /// </summary>
     public static async Task<List<CommentInfo>> FetchAndCleanUnresolvedCommentsAsync(
-        string owner, string repo, int prNumber, string prAuthor = "", string currentUser = "", IReadOnlyList<ReviewInfo>? approvals = null)
+        GitHubRepo repo, int prNumber, string prAuthor = "", string currentUser = "", IReadOnlyList<ReviewInfo>? approvals = null)
     {
-        var comments = await FetchUnresolvedCommentsAsync(owner, repo, prNumber, prAuthor, currentUser);
+        var comments = await FetchUnresolvedCommentsAsync(repo, prNumber, prAuthor, currentUser);
 
         var botWaiting = comments
             .Where(c => c.IsWaitingForReply && IsBotReviewer(c.Author))
@@ -396,7 +400,7 @@ public static class PrStatusFetcher
         foreach (var comment in botWaiting)
         {
             DebugLogger.Log("BotAutoResolve", $"Auto-resolving bot thread {comment.Id} (author: {comment.Author})");
-            var resolved = await ResolveThreadAsync(comment.Id);
+            var resolved = await ResolveThreadAsync(repo, comment.Id);
             if (resolved)
             {
                 comments.Remove(comment);
@@ -424,7 +428,7 @@ public static class PrStatusFetcher
             foreach (var comment in approvedWaiting)
             {
                 DebugLogger.Log("ApprovalAutoResolve", $"Auto-resolving thread {comment.Id} (author: {comment.Author} approved after our reply)");
-                var resolved = await ResolveThreadAsync(comment.Id);
+                var resolved = await ResolveThreadAsync(repo, comment.Id);
                 if (resolved)
                 {
                     comments.Remove(comment);
@@ -445,7 +449,7 @@ public static class PrStatusFetcher
     /// Returns true if successfully resolved, false otherwise.
     /// Retries once on failure.
     /// </summary>
-    public static async Task<bool> ResolveThreadAsync(string threadId)
+    public static async Task<bool> ResolveThreadAsync(GitHubRepo repo, string threadId)
     {
         var mutation = $"mutation {{ resolveReviewThread(input: {{threadId: \\\"{threadId}\\\"}}) {{ thread {{ isResolved }} }} }}";
 
@@ -453,7 +457,7 @@ public static class PrStatusFetcher
         {
             try
             {
-                var json = await RunGhAsync($"api graphql -f query=\"{mutation}\"");
+                var json = await RunGhAsync($"api graphql -f query=\"{mutation}\"", repo.Host);
                 using var doc = JsonDocument.Parse(json);
                 var isResolved = doc.RootElement
                     .GetProperty("data")
@@ -479,12 +483,12 @@ public static class PrStatusFetcher
     /// Fetches the list of currently requested reviewers on a PR.
     /// Returns login names (e.g. ["reviewer1", "reviewer2"]).
     /// </summary>
-    public static async Task<HashSet<string>?> FetchRequestedReviewersAsync(string owner, string repo, int prNumber)
+    public static async Task<HashSet<string>?> FetchRequestedReviewersAsync(GitHubRepo repo, int prNumber)
     {
         try
         {
             var json = await RunGhAsync(
-                $"api repos/{owner}/{repo}/pulls/{prNumber}/requested_reviewers --jq \"[.users[].login]\"");
+                $"api repos/{repo.Owner}/{repo.Name}/pulls/{prNumber}/requested_reviewers --jq \"[.users[].login]\"", repo.Host);
             using var doc = JsonDocument.Parse(json);
             var reviewers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in doc.RootElement.EnumerateArray())
@@ -506,10 +510,10 @@ public static class PrStatusFetcher
     /// Fetches the hash of every commit on the PR (the API returns at most 250).
     /// Auto mode uses this to confirm a reported fix was actually pushed before resolving its thread.
     /// </summary>
-    public static async Task<List<string>> FetchPrCommitHashesAsync(string owner, string repo, int prNumber)
+    public static async Task<List<string>> FetchPrCommitHashesAsync(GitHubRepo repo, int prNumber)
     {
         var json = await RunGhAsync(
-            $"api \"repos/{owner}/{repo}/pulls/{prNumber}/commits?per_page=100\" --paginate --slurp");
+            $"api \"repos/{repo.Owner}/{repo.Name}/pulls/{prNumber}/commits?per_page=100\" --paginate --slurp", repo.Host);
 
         using var doc = JsonDocument.Parse(json);
         return doc.RootElement.EnumerateArray()
@@ -523,11 +527,11 @@ public static class PrStatusFetcher
     /// Returns true if the issue exists and is an issue rather than a pull request.
     /// Auto mode uses this to confirm a follow-up issue before linking it in a reply.
     /// </summary>
-    public static async Task<bool> IssueExistsAsync(string owner, string repo, int number)
+    public static async Task<bool> IssueExistsAsync(GitHubRepo repo, int number)
     {
         try
         {
-            var json = await RunGhAsync($"api repos/{owner}/{repo}/issues/{number}");
+            var json = await RunGhAsync($"api repos/{repo.Owner}/{repo.Name}/issues/{number}", repo.Host);
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             return root.TryGetProperty("number", out var n) && n.ValueKind == JsonValueKind.Number && n.GetInt32() == number &&
@@ -535,7 +539,7 @@ public static class PrStatusFetcher
         }
         catch (Exception ex)
         {
-            DebugLogger.Log("IssueExists", $"{owner}/{repo}#{number} not confirmed: {ex.Message}");
+            DebugLogger.Log("IssueExists", $"{repo.DisplayName}#{number} not confirmed: {ex.Message}");
             return false;
         }
     }
@@ -545,11 +549,11 @@ public static class PrStatusFetcher
     /// Uses the repository rulesets API, which is accessible to anyone with read access.
     /// Returns false on API failure (permissions, older GH Enterprise, etc.).
     /// </summary>
-    public static async Task<bool> FetchRequiresConversationResolutionAsync(string owner, string repo, string branch)
+    public static async Task<bool> FetchRequiresConversationResolutionAsync(GitHubRepo repo, string branch)
     {
         try
         {
-            var json = await RunGhAsync($"api repos/{owner}/{repo}/rules/branches/{branch}");
+            var json = await RunGhAsync($"api repos/{repo.Owner}/{repo.Name}/rules/branches/{branch}", repo.Host);
             using var doc = JsonDocument.Parse(json);
 
             foreach (var rule in doc.RootElement.EnumerateArray())
@@ -560,7 +564,7 @@ public static class PrStatusFetcher
                     parameters.TryGetProperty("required_review_thread_resolution", out var required) &&
                     required.ValueKind == JsonValueKind.True)
                 {
-                    DebugLogger.Log("BranchRules", $"Conversation resolution required for {owner}/{repo}:{branch}");
+                    DebugLogger.Log("BranchRules", $"Conversation resolution required for {repo.DisplayName}:{branch}");
                     return true;
                 }
             }
@@ -569,13 +573,13 @@ public static class PrStatusFetcher
         }
         catch (Exception ex)
         {
-            DebugLogger.Log("BranchRules", $"Could not fetch rulesets for {owner}/{repo}:{branch}: {ex.Message} — defaulting to false");
+            DebugLogger.Log("BranchRules", $"Could not fetch rulesets for {repo.DisplayName}:{branch}: {ex.Message} — defaulting to false");
             return false;
         }
     }
 
     /// <summary>
-    /// Fetches all open PRs authored by or assigned to the given user.
+    /// Fetches all open github.com PRs authored by or assigned to the given user.
     /// </summary>
     public static async Task<List<UserPrInfo>> FetchUserPrsAsync(string user)
     {
@@ -584,7 +588,7 @@ public static class PrStatusFetcher
         // Fetch PRs authored by user
         try
         {
-            var json = await RunGhAsync($"search prs --author={user} --state=open --json number,title,url,repository --limit 50");
+            var json = await RunGhAsync($"search prs --author={user} --state=open --json number,title,url,repository --limit 50", GitHubRepo.DefaultHost);
             ParseSearchResults(json, prs);
         }
         catch (Exception ex) { DebugLogger.Error("FetchUserPrs", $"Failed to fetch authored PRs for {user}: {ex.Message}"); }
@@ -592,7 +596,7 @@ public static class PrStatusFetcher
         // Fetch PRs assigned to user
         try
         {
-            var json = await RunGhAsync($"search prs --assignee={user} --state=open --json number,title,url,repository --limit 50");
+            var json = await RunGhAsync($"search prs --assignee={user} --state=open --json number,title,url,repository --limit 50", GitHubRepo.DefaultHost);
             ParseSearchResults(json, prs);
         }
         catch (Exception ex) { DebugLogger.Error("FetchUserPrs", $"Failed to fetch assigned PRs for {user}: {ex.Message}"); }
@@ -703,31 +707,10 @@ public static class PrStatusFetcher
         }
     }
 
-    private static async Task<string> RunGhAsync(string arguments, bool stripTokenEnv = false)
+    private static async Task<string> RunGhAsync(string arguments, string host, bool stripTokenEnv = false)
     {
         using var process = new Process();
-        process.StartInfo = new ProcessStartInfo
-        {
-            FileName = "gh",
-            Arguments = arguments,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            RedirectStandardInput = true, // isolate child from parent's MCP stdin pipe
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        process.StartInfo.Environment["GH_PROMPT_DISABLED"] = "1";
-        process.StartInfo.Environment["GH_NO_UPDATE_NOTIFIER"] = "1";
-
-        if (stripTokenEnv)
-        {
-            // The Copilot CLI host injects GITHUB_TOKEN (from GITHUB_COPILOT_GITHUB_TOKEN)
-            // into MCP server child processes. This token authenticates as "Copilot" (the app),
-            // not the actual user. Strip these so `gh` falls back to the user's keyring auth.
-            var env = process.StartInfo.Environment;
-            env.Remove("GITHUB_TOKEN");
-            env.Remove("GH_TOKEN");
-        }
+        process.StartInfo = GitHubCli.CreateStartInfo(arguments, host, stripTokenEnv);
 
         process.Start();
         process.StandardInput.Close(); // signal EOF so gh doesn't wait on stdin
