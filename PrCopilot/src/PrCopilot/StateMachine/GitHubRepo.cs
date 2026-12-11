@@ -30,8 +30,11 @@ public sealed record GitHubRepo(string Host, string Owner, string Name)
     /// <summary>owner/name on github.com, host/owner/name on any other host.</summary>
     public string DisplayName => IsDefaultHost ? $"{Owner}/{Name}" : $"{Host}/{Owner}/{Name}";
 
-    /// <summary>Identifies the repository in monitor IDs and file names; unchanged from earlier releases on github.com.</summary>
-    public string Slug => IsDefaultHost ? $"{Owner}-{Name}" : $"{Host}-{Owner}-{Name}";
+    /// <summary>
+    /// Identifies the repository in monitor IDs and file names; unchanged from earlier releases on github.com. Other hosts
+    /// join the parts with '+', which no host, owner, or name can contain, so their slugs never match another repository's.
+    /// </summary>
+    public string Slug => IsDefaultHost ? $"{Owner}-{Name}" : $"{Host}+{Owner}+{Name}";
 
     /// <summary>
     /// Validates agent-supplied repository coordinates. A missing host means github.com.

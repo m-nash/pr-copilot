@@ -1459,7 +1459,7 @@ public class MonitorFlowToolsTests : IDisposable
         var state = new MonitorState { Host = "msft.ghe.com", Owner = owner, Repo = "repo", PrNumber = 42, SessionFolder = _gh.DirectoryPath };
         File.WriteAllText(state.LogFile + ".viewer.pid",
             Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        var monitorId = $"pr-msft.ghe.com-{owner}-repo-42";
+        var monitorId = $"pr-msft.ghe.com+{owner}+repo-42";
         try
         {
             using var response = JsonDocument.Parse(
