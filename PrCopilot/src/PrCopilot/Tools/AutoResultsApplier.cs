@@ -49,7 +49,7 @@ internal static class AutoResultsApplier
             if (result.Decision is AutoCommentResult.Fixed or AutoCommentResult.FollowUp || PrStatusFetcher.IsBotReviewer(comment.Author))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var (resolved, output) = await GitHubCliExecutor.ResolveThreadAsync(comment.Id);
+                var (resolved, output) = await GitHubCliExecutor.ResolveThreadAsync(state.Repository, comment.Id);
                 if (!resolved)
                     DebugLogger.Error("AutoMode", $"Replied but could not resolve thread {comment.Id}: {output}");
 
@@ -131,7 +131,7 @@ internal static class AutoResultsApplier
     {
         try
         {
-            return await PrStatusFetcher.FetchPrCommitHashesAsync(state.Owner, state.Repo, state.PrNumber);
+            return await PrStatusFetcher.FetchPrCommitHashesAsync(state.Repository, state.PrNumber);
         }
         catch (Exception ex)
         {
@@ -150,7 +150,15 @@ internal static class AutoResultsApplier
                 continue;
             }
 
-            if (!await PrStatusFetcher.IssueExistsAsync(owner, repo, number))
+            // Only shorthand references belong to the PR's host; checking a link to another host there would confirm an unrelated issue.
+            if (Uri.TryCreate(result.IssueUrl!.Trim(), UriKind.Absolute, out var issueUri) &&
+                !issueUri.Host.Equals(state.Host, StringComparison.OrdinalIgnoreCase))
+            {
+                result.HandToUser($"follow-up issue {result.IssueUrl} is on {issueUri.Host}, not {state.Host} where the PR is");
+                continue;
+            }
+
+            if (!await PrStatusFetcher.IssueExistsAsync(new GitHubRepo(state.Host, owner, repo), number))
             {
                 result.HandToUser($"follow-up issue {owner}/{repo}#{number} could not be found");
                 continue;
@@ -174,7 +182,7 @@ internal static class AutoResultsApplier
         List<CommentInfo> threads;
         try
         {
-            threads = await PrStatusFetcher.FetchUnresolvedCommentsAsync(state.Owner, state.Repo, state.PrNumber, state.PrAuthor, state.CurrentUser);
+            threads = await PrStatusFetcher.FetchUnresolvedCommentsAsync(state.Repository, state.PrNumber, state.PrAuthor, state.CurrentUser);
         }
         catch (Exception ex)
         {
@@ -203,7 +211,7 @@ internal static class AutoResultsApplier
         if (reviewers.Count == 0)
             return;
 
-        var requested = await PrStatusFetcher.FetchRequestedReviewersAsync(state.Owner, state.Repo, state.PrNumber);
+        var requested = await PrStatusFetcher.FetchRequestedReviewersAsync(state.Repository, state.PrNumber);
         if (requested is null)
             return;
 
@@ -214,7 +222,7 @@ internal static class AutoResultsApplier
                 continue;
 
             cancellationToken.ThrowIfCancellationRequested();
-            var (success, output) = await GitHubCliExecutor.RequestReviewAsync(state.Owner, state.Repo, state.PrNumber, reviewer);
+            var (success, output) = await GitHubCliExecutor.RequestReviewAsync(state.Repository, state.PrNumber, reviewer);
             if (success)
                 state.ReviewsReRequested.Add(reviewer);
             else

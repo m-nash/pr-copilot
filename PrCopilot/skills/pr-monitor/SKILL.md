@@ -47,13 +47,15 @@ This skill uses a **state machine architecture**: the `pr-copilot` MCP server ma
 
 When triggered:
 
-1. **Identify the PR**: Use the current branch to find the open PR number, owner, and repo.
+1. **Identify the PR**: Use the current branch to find the open PR number, owner, repo, and host (the hostname in the PR URL).
 2. **Get session folder**: Use the session state folder path (from your environment context).
 3. **Call `pr_monitor_start`** — this creates the log file, fetches all data, and **automatically launches the viewer** if one isn't already running:
    ```
    pr_monitor_start(owner, repo, prNumber, sessionFolder)
    ```
    This returns a `monitor_id`, PR title, URL, CI counts, and other status data. The viewer is launched by the MCP server — the agent does NOT need to launch it.
+
+   For a PR outside github.com, also pass `host` (for example `host="msft.ghe.com"` for `https://msft.ghe.com/...`). `gh` must be logged in to that host (`gh auth login --hostname <host>`); if it isn't, tell the user to run that command.
 
    Pass `mode="auto"` when the user asks for auto mode (for example, "monitor this PR in auto mode") and `mode="interactive"` when they ask to turn it off. Otherwise omit `mode`, which keeps the current mode. Calling `pr_monitor_start` on a running monitor switches its mode; then reconnect with `ready` as usual.
 
@@ -130,7 +132,7 @@ Tasks whose instructions begin with `AUTO MODE` are pre-approved by the user for
 
 ## Monitor All My PRs
 
-When the user says "monitor all my PRs", "watch all my PRs", or similar:
+When the user says "monitor all my PRs", "watch all my PRs", or similar (this covers github.com PRs only; start other hosts' PRs individually):
 
 1. **Get session folder**: Use the session state folder path (from your environment context).
 2. **Call `pr_monitor_start_all`**:

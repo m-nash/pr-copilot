@@ -14,6 +14,7 @@ internal sealed class FakeGitHubCliFixture : IDisposable
     private readonly string _resolveDirectory;
     private readonly string _mergeDirectory;
     private readonly string _routesFile;
+    private readonly string _environmentCaptureFile;
     private readonly Dictionary<string, string[]> _routes = new();
     private bool _disposed;
 
@@ -30,6 +31,7 @@ internal sealed class FakeGitHubCliFixture : IDisposable
         _resolveDirectory = Path.Combine(_directory, "resolve");
         _mergeDirectory = Path.Combine(_directory, "merge");
         _routesFile = Path.Combine(_directory, "routes.json");
+        _environmentCaptureFile = Path.Combine(_directory, "environment.jsonl");
         File.WriteAllText(_responseFile, "[]");
 
         SetEnvironment("PATH", executableDirectory + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH"));
@@ -43,6 +45,30 @@ internal sealed class FakeGitHubCliFixture : IDisposable
         SetEnvironment("PR_COPILOT_TEST_GH_PR_INFO", "");
         SetEnvironment("PR_COPILOT_TEST_GH_MERGE_BARRIER", "");
         SetEnvironment("PR_COPILOT_TEST_GH_ROUTES", "");
+        SetEnvironment("PR_COPILOT_TEST_GH_ENV_CAPTURE", _environmentCaptureFile);
+    }
+
+    /// <summary>Sets a variable the fake gh inherits, restoring the original value on dispose.</summary>
+    public void SetEnvironmentVariable(string name, string? value)
+    {
+        _originalEnvironment.TryAdd(name, Environment.GetEnvironmentVariable(name));
+        Environment.SetEnvironmentVariable(name, value);
+    }
+
+    /// <summary>The GH_HOST and token variable names each fake gh call saw, in call order.</summary>
+    public IReadOnlyList<(string? Host, string[] Tokens)> ReadEnvironments()
+    {
+        if (!File.Exists(_environmentCaptureFile))
+            return [];
+
+        var environments = new List<(string? Host, string[] Tokens)>();
+        foreach (var line in File.ReadAllLines(_environmentCaptureFile))
+        {
+            using var entry = JsonDocument.Parse(line);
+            environments.Add((entry.RootElement.GetProperty("host").GetString(),
+                entry.RootElement.GetProperty("tokens").EnumerateArray().Select(token => token.GetString()!).ToArray()));
+        }
+        return environments;
     }
 
     public void Respond(string response, int exitCode = 0)

@@ -9,6 +9,7 @@ namespace PrCopilot.StateMachine;
 public class MonitorState
 {
     // PR identity
+    public string Host { get; set; } = GitHubRepo.DefaultHost;
     public string Owner { get; set; } = "";
     public string Repo { get; set; } = "";
     public int PrNumber { get; set; }
@@ -17,6 +18,9 @@ public class MonitorState
     public string PrUrl { get; set; } = "";
     public string PrAuthor { get; set; } = "";
 
+    /// <summary>The repository every gh call for this PR runs against.</summary>
+    public GitHubRepo Repository => new(Host, Owner, Repo);
+
     /// <summary>The GitHub username of the person running this tool (from gh api user).</summary>
     public string CurrentUser { get; set; } = "";
     public string HeadSha { get; set; } = "";
@@ -24,8 +28,8 @@ public class MonitorState
     public string BaseBranch { get; set; } = "";
     public string SessionFolder { get; set; } = "";
 
-    // File paths (derived from session folder + owner/repo/PR number to avoid collisions)
-    private string FilePrefix => $"pr-monitor-{Owner}-{Repo}-{PrNumber}";
+    // File paths (derived from session folder + host/owner/repo/PR number to avoid collisions)
+    private string FilePrefix => $"pr-monitor-{Repository.Slug}-{PrNumber}";
     public string LogFile => Path.Combine(SessionFolder, $"{FilePrefix}.log");
     public string TriggerFile => Path.Combine(SessionFolder, $"{FilePrefix}.trigger");
     public string DebugLogFile => Path.Combine(SessionFolder, $"{FilePrefix}.debug.log");
