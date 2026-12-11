@@ -1,6 +1,7 @@
 // Licensed under the MIT License.
 
 using System.Diagnostics;
+using System.Text;
 
 namespace PrCopilot.StateMachine;
 
@@ -22,6 +23,9 @@ internal static class GitHubCli
             Arguments = arguments,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            // gh writes UTF-8, but .NET decodes redirected output with the console code page unless told otherwise.
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             RedirectStandardInput = true, // isolate child from parent's MCP stdin pipe
             UseShellExecute = false,
             CreateNoWindow = true
