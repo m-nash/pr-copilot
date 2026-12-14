@@ -3674,48 +3674,40 @@ public class StateMachineTests
     }
 
     [Fact]
-    public void AutoMode_MergeBlockedByPolicy_RetriesOnceApprovalsOrChecksChange()
+    public void AutoMode_MergeBlockedByPolicy_AsksWhetherToAdminMerge()
     {
         var state = CreateState();
         state.AutoMode = true;
         SetChecksAllGreen(state);
         state.Approvals = [new ReviewInfo { Author = "approver", State = "APPROVED" }];
 
-        var blocked = MonitorTransitions.BuildAutoMergeBlockedAction(state, "the base branch policy prohibits the merge");
+        var prompt = MonitorTransitions.BuildAutoMergeBlockedAction(state, "the base branch policy prohibits the merge");
+        var adminMerge = MonitorTransitions.ProcessEvent(state, "user_chose", "merge_admin", null);
 
-        Assert.Equal("polling", blocked.Action);
+        Assert.Equal("ask_user", prompt.Action);
+        Assert.StartsWith("🤖 Auto mode needs you:", prompt.Question);
+        Assert.Contains("the base branch policy prohibits the merge", prompt.Question);
+        Assert.Equal(["Force merge (--admin)", "Wait for another approver"], prompt.Choices);
+        Assert.Equal("merge_pr_admin", adminMerge.Task);
+    }
+
+    [Fact]
+    public void AutoMode_MergeBlockedByPolicy_WaitsForAnotherApprovalThenMerges()
+    {
+        var state = CreateState();
+        state.AutoMode = true;
+        SetChecksAllGreen(state);
+        state.Approvals = [new ReviewInfo { Author = "approver", State = "APPROVED" }];
+        MonitorTransitions.BuildAutoMergeBlockedAction(state, "the base branch policy prohibits the merge");
+
+        var waiting = MonitorTransitions.ProcessEvent(state, "user_chose", "wait_for_approver", null);
+
+        Assert.Equal("polling", waiting.Action);
         Assert.Null(MonitorTransitions.DetectTerminalState(state, [], false));
         state.Approvals = [.. state.Approvals, new ReviewInfo { Author = "second", State = "APPROVED" }];
-        Assert.Equal(TerminalStateType.ApprovedCiGreen, MonitorTransitions.DetectTerminalState(state, [], false));
-    }
-
-    [Fact]
-    public void AutoMode_MergeBlockedByPolicy_RetriesWhenApproversChangeAtSameCount()
-    {
-        var state = CreateState();
-        state.AutoMode = true;
-        SetChecksAllGreen(state);
-        state.Approvals = [new ReviewInfo { Author = "teammate", State = "APPROVED", SubmittedAt = new DateTime(2026, 11, 18, 10, 0, 0, DateTimeKind.Utc) }];
-        MonitorTransitions.BuildAutoMergeBlockedAction(state, "the base branch policy prohibits the merge");
-
-        state.Approvals = [new ReviewInfo { Author = "code-owner", State = "APPROVED", SubmittedAt = new DateTime(2026, 11, 18, 11, 0, 0, DateTimeKind.Utc) }];
-
-        Assert.Equal(TerminalStateType.ApprovedCiGreen, MonitorTransitions.DetectTerminalState(state, [], false));
-    }
-
-    [Fact]
-    public void AutoMode_MergeBlockedByPolicy_RetriesAfterIntervalWithoutVisibleChange()
-    {
-        var state = CreateState();
-        state.AutoMode = true;
-        SetChecksAllGreen(state);
-        state.Approvals = [new ReviewInfo { Author = "approver", State = "APPROVED" }];
-        MonitorTransitions.BuildAutoMergeBlockedAction(state, "the base branch policy prohibits the merge");
-        Assert.Null(MonitorTransitions.DetectTerminalState(state, [], false));
-
-        state.AutoMergeBlockedAt = DateTime.UtcNow - MonitorTransitions.AutoMergeRetryInterval - TimeSpan.FromSeconds(1);
-
-        Assert.Equal(TerminalStateType.ApprovedCiGreen, MonitorTransitions.DetectTerminalState(state, [], false));
+        var terminal = MonitorTransitions.DetectTerminalState(state, [], false);
+        Assert.Equal(TerminalStateType.ApprovedCiGreen, terminal);
+        Assert.Equal("merge_pr", MonitorTransitions.BuildTerminalAction(state, terminal!.Value).Task);
     }
 
     [Fact]
