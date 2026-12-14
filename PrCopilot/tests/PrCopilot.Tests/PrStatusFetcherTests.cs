@@ -68,6 +68,22 @@ public class PrStatusFetcherTests : IDisposable
     }
 
     [Fact]
+    public async Task FetchUnresolvedCommentsAsync_KeepsNonAsciiText()
+    {
+        _gh.RespondToPages("graphql", """
+            {"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"c"},"nodes":[
+              {"id":"thread-1","isResolved":false,"isOutdated":false,
+               "comments":{"totalCount":1,"nodes":[{"databaseId":1,"author":{"login":"reviewer","__typename":"User"},"authorAssociation":"MEMBER","body":"Range changes take 7–9 seconds 🤖","url":"https://github.com/owner/repo/pull/42#discussion_r1","path":"src/File.cs","line":10}]},
+               "lastReply":{"nodes":[{"author":{"login":"reviewer","__typename":"User"},"authorAssociation":"MEMBER","createdAt":"2026-12-10T00:00:00Z"}]}}
+            ]}}}}}
+            """);
+
+        var comment = Assert.Single(await PrStatusFetcher.FetchUnresolvedCommentsAsync(Repository, 42, "author"));
+
+        Assert.Equal("Range changes take 7–9 seconds 🤖", comment.Body);
+    }
+
+    [Fact]
     public async Task FetchUnresolvedCommentsAsync_KeepsGitHubActionsThreads()
     {
         // Workflow reviewers such as Azure/azure-sdk-for-net's pr-re-review post their threads as github-actions[bot].
